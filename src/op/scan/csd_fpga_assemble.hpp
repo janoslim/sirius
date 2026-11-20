@@ -87,6 +87,15 @@ class csd_tile_decoder {
                    rmm::device_async_resource_ref mr,
                    bool v5_tiles = false);
 
+  /// Key Idea 3 zero-copy overload: @p device_regions is already resident in GPU memory (`ki3_parse_and_sum_index_kernel`).
+  csd_tile_decoder(rmm::device_uvector<csd_tile_region>&& device_regions,
+                   std::size_t region_count,
+                   std::size_t value_tiles,
+                   std::size_t string_tiles,
+                   ::cuda::stream_ref stream,
+                   rmm::device_async_resource_ref mr,
+                   bool v5_tiles = false);
+
   /// Walk every region's tile headers and record where each tile starts; malformed tiles raise the error code.
   void locate_tiles();
   /// Unpack every fixed-width and dictionary tile into its output column.

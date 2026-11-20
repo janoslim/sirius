@@ -212,4 +212,18 @@ struct PreparedScanJobs {
 /// Build the 64-byte job descriptor beats and 64 B-aligned input buffer addresses for @p request.
 [[nodiscard]] PreparedScanJobs prepare_scan_jobs(FileScanRequest const& request, std::uint32_t compact_tiles_mode);
 
+/// FPGA user functions of /mnt/dpu-olap/lake8/d0..d7 (serials S6FWNG0R600092, -286, -208, -094, -203, -202, -287,
+/// -292), after the 2026-11-04 PCIe re-enumeration. Shared by the host runtime and the Key Idea 3 GPU runtime.
+inline constexpr std::array<char const*, 8> kSmartSsdFpgaBdfs = {
+  "0000:0d:00.1", "0000:1c:00.1", "0000:21:00.1", "0000:11:00.1",
+  "0000:18:00.1", "0000:6d:00.1", "0000:76:00.1", "0000:71:00.1"};
+
+/// Engine statistics from the two drains' summary pairs (each 2 x 64 B, as the drains wrote them). Throws, naming
+/// @p what, on a missing summary magic, an engine error code, or a chars beat count that disagrees.
+[[nodiscard]] ScanStats parse_scan_summary(std::uint32_t const* main_summary, std::uint32_t const* chars_summary,
+                                           std::string const& what);
+
+/// One 64-byte index record of the main stream; throws without the index magic.
+[[nodiscard]] IndexRecord parse_index_record(std::uint32_t const* words);
+
 }  // namespace sirius::flowcsd::csd

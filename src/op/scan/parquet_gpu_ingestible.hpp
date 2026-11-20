@@ -42,6 +42,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -401,6 +402,23 @@ class parquet_gpu_ingestible : public gpu_ingestible {
                                                   std::size_t file_index,
                                                   std::shared_ptr<io::ioctx> const& io_ctx);
 
+  /// Key Idea 3 Step ①: read all `_file_paths` tails via GPU NVMe (`QP_0`), parse Thrift `FileMetaData`
+  /// (1 GPU thread/file), and prune row groups on the GPU (`0` host `pread`, `0` host Thrift parse).
+  void ensure_ki3_files_planned();
+
+  /// Shared schema/profile validation and per-row-group byte accounting for both host-parsed and GPU-parsed footers.
+  std::unique_ptr<scan_info> finalize_file_scan_info(
+    std::string const& file_path,
+    std::size_t file_index,
+    std::shared_ptr<io::sirius_datasource> sirius_ds,
+    std::shared_ptr<cudf::io::parquet::FileMetaData const> file_metadata,
+    std::vector<uint8_t> original_schema,
+    std::string arrow_schema,
+    std::span<uint8_t const> original_logical_annotations,
+    parquet_encryption_evidence encryption,
+    std::size_t footer_len,
+    std::optional<std::vector<cudf::size_type>> prepruned_row_groups);
+
   /// Add the carrier and user-requested virtual columns to a decoded parquet batch.
   [[nodiscard]] std::unique_ptr<cudf::table> append_virtual_columns(
     std::unique_ptr<cudf::table> decoded,
@@ -480,6 +498,11 @@ class parquet_gpu_ingestible : public gpu_ingestible {
   // Per-file metadata-scan cursor. next_split_provider hands out one file index
   // per claim; the coalescer downstream batches files and chunks row groups.
   std::atomic<std::size_t> _next_file_idx{0};
+
+  // Key Idea 3 GPU-planned per-file metadata units, populated once per table scan on the GPU.
+  std::once_flag _ki3_planned_once;
+  std::vector<std::unique_ptr<scan_info>> _ki3_planned_files;
+  std::exception_ptr _ki3_plan_error;
 
   // Dynamic join filters shared with the producing hash join; null when none are wired.
   // AST-capable filters are ANDed into the parquet reader filter; membership filtering happens in

@@ -508,7 +508,10 @@ class parquet_batch_coalescer : public batch_coalescer {
         (!_slices.empty() || !cur_rgs.empty()) && _cap > 0 && prospective_peak > _cap;
       bool const row_cap_hit = (!_slices.empty() || !cur_rgs.empty()) &&
                                _acc_rows + cur_rows + rg.num_rows > cudf_max_rows;
-      if (byte_cap_hit || row_cap_hit) {
+      bool const ki3_cap_hit =
+        csd_ki3_enabled() && (!_slices.empty() || !cur_rgs.empty()) &&
+        (prospective_runs > 32 || prospective_working > (512ULL << 20));
+      if (byte_cap_hit || row_cap_hit || ki3_cap_hit) {
         seal_file();
         return {emit_current(), false};
       }
@@ -560,9 +563,13 @@ class parquet_batch_coalescer : public batch_coalescer {
  private:
   std::unique_ptr<scan_info> emit_current()
   {
-    auto reader_options   = _run_reader_options ? _run_reader_options : _reader_options;
-    auto per_slice_ranges = slice_column_chunk_ranges(_slices, reader_options, _ranges_cache);
-    auto hints            = parquet_fadvise_entries(_slices, per_slice_ranges);
+    auto reader_options = _run_reader_options ? _run_reader_options : _reader_options;
+    std::vector<std::vector<cudf::io::text::byte_range_info>> per_slice_ranges;
+    std::vector<scan_info::fadvise_entry> hints;
+    if (!csd_ki3_enabled()) {
+      per_slice_ranges = slice_column_chunk_ranges(_slices, reader_options, _ranges_cache);
+      hints            = parquet_fadvise_entries(_slices, per_slice_ranges);
+    }
     auto split            = std::make_unique<parquet_split_info>(std::move(hints));
     split->rg_slices      = std::move(_slices);
     split->reader_options = std::move(reader_options);
@@ -959,6 +966,13 @@ std::function<std::unique_ptr<op::scan::scan_info>()> parquet_gpu_ingestible::ne
   auto const idx = _next_file_idx.fetch_add(1, std::memory_order_relaxed);
   if (idx >= _file_paths.size()) { return nullptr; }  // lost the race for the final file
 
+  if (csd_ki3_gpu_footer_enabled()) {
+    return [this, idx]() -> std::unique_ptr<scan_info> {
+      ensure_ki3_files_planned();
+      return std::move(_ki3_planned_files.at(idx));
+    };
+  }
+
   // Route each file to its own backend (s3:// -> rest, local -> uring/kvikio) so a
   // mixed-scheme scan opens every file on the right ioctx.  One metadata-scan task
   // per file; row-group chunking and file bundling happen downstream in
@@ -993,6 +1007,70 @@ std::function<std::unique_ptr<op::scan::scan_info>()> parquet_gpu_ingestible::ne
   };
 }
 
+void parquet_gpu_ingestible::ensure_ki3_files_planned()
+{
+  std::call_once(_ki3_planned_once, [this] {
+    try {
+      if (_file_paths.empty()) { return; }
+      nvtx_scoped_range const plan_range{"sirius::metadata::ki3_gpu_plan_files"};
+
+      auto const table_name =
+        std::filesystem::path(_file_paths.front()).parent_path().filename().string();
+      bool const gpu_string_filter = csd_is_gpu_string_filter_scan(table_name);
+      std::vector<std::string> target_cols;
+      if (gpu_string_filter || _plan->output_layout.empty()) {
+        target_cols = _plan->data_column_names();
+      } else {
+        target_cols.reserve(_plan->output_layout.size());
+        for (auto const& entry : _plan->output_layout) {
+          if (entry.source == scan_plan::output_entry::DATA) {
+            target_cols.push_back(_plan->data_columns.at(entry.idx).name);
+          }
+        }
+      }
+
+      std::vector<csd_ki3_null_predicate> null_preds;
+      for (auto const& pred : _null_prune_predicates) {
+        auto const batch_index = static_cast<std::size_t>(pred.batch_index);
+        if (batch_index >= _plan->data_columns.size()) { continue; }
+        auto const primary_idx = _plan->data_columns[batch_index].primary_idx;
+        if (primary_idx >= _info->returned_types.size()) { continue; }
+        auto const& column_type = _info->returned_types[primary_idx];
+        if (column_type.id() == sirius::type_id::LIST || column_type.id() == sirius::type_id::ARRAY ||
+            column_type.id() == sirius::type_id::STRUCT) {
+          continue;
+        }
+        null_preds.push_back({_plan->batch_column_name(pred.batch_index), pred.expects_null});
+      }
+
+      auto planned = csd_ki3_plan_table_files(_file_paths, target_cols, null_preds);
+      _ki3_planned_files.resize(planned.size());
+      for (std::size_t idx = 0; idx < planned.size(); ++idx) {
+        auto const& fp = _file_paths[idx];
+        if (_info->profiles->counters) {
+          _info->profiles->counters->parquet_phase(fp, true);
+          _info->profiles->counters->parquet_metadata(fp, false);
+        }
+        auto& pf = planned[idx];
+        parquet_encryption_evidence encryption{false, false, true};
+        _ki3_planned_files[idx] = finalize_file_scan_info(fp,
+                                                          idx,
+                                                          /*sirius_ds=*/nullptr,
+                                                          std::move(pf.file_metadata),
+                                                          std::move(pf.original_schema),
+                                                          /*arrow_schema=*/std::string{},
+                                                          pf.original_logical_annotations,
+                                                          encryption,
+                                                          pf.footer_byte_len,
+                                                          std::move(pf.retained_row_groups));
+      }
+    } catch (...) {
+      _ki3_plan_error = std::current_exception();
+    }
+  });
+  if (_ki3_plan_error) { std::rethrow_exception(_ki3_plan_error); }
+}
+
 //===----------------------------------------------------------------------===//
 // build_file_scan_info — per-file footer read + row-group pruning
 //===----------------------------------------------------------------------===//
@@ -1003,7 +1081,6 @@ std::unique_ptr<scan_info> parquet_gpu_ingestible::build_file_scan_info(
       _execution_completion->injections->hold_footer_index == file_index + 1) {
     _execution_completion->hold_footer_for_testing(file_index + 1);
   }
-  auto stream = cudf::get_default_stream();
   if (_info->profiles->counters) _info->profiles->counters->parquet_phase(file_path, true);
 
   // Resolve the file to a sirius_datasource (own io backend, prefetch cache and
@@ -1023,8 +1100,6 @@ std::unique_ptr<scan_info> parquet_gpu_ingestible::build_file_scan_info(
     throw std::runtime_error("[parquet_gpu_ingestible] no backend supports path: " + file_path);
   }
 
-  // Local copy of the shared options; the per-file filter pushdown decision is
-  // applied here, never on _reader_options.
   auto opts = *_reader_options;
 
   // Obtain footer metadata — from the datasource's cached parquet_metadata when
@@ -1078,6 +1153,32 @@ std::unique_ptr<scan_info> parquet_gpu_ingestible::build_file_scan_info(
     }
     throw;
   }
+  return finalize_file_scan_info(file_path,
+                                 file_index,
+                                 std::move(sirius_ds),
+                                 std::move(file_metadata),
+                                 resolved_metadata->original_schema,
+                                 resolved_metadata->arrow_schema,
+                                 resolved_metadata->original_logical_annotations,
+                                 encryption,
+                                 footer_len,
+                                 std::nullopt);
+}
+
+std::unique_ptr<scan_info> parquet_gpu_ingestible::finalize_file_scan_info(
+  std::string const& file_path,
+  std::size_t file_index,
+  std::shared_ptr<io::sirius_datasource> sirius_ds,
+  std::shared_ptr<cudf::io::parquet::FileMetaData const> file_metadata,
+  std::vector<uint8_t> original_schema,
+  std::string arrow_schema,
+  std::span<uint8_t const> original_logical_annotations,
+  parquet_encryption_evidence encryption,
+  std::size_t footer_len,
+  std::optional<std::vector<cudf::size_type>> prepruned_row_groups)
+{
+  auto stream = cudf::get_default_stream();
+  auto opts   = *_reader_options;
   // Everything after the footer up to the return plans this file's row groups:
   // schema checks, filter translation, statistics pruning (cuDF
   // filter_row_groups_with_stats, which runs GPU kernels) and size estimates.
@@ -1112,7 +1213,7 @@ std::unique_ptr<scan_info> parquet_gpu_ingestible::build_file_scan_info(
     auto checked = check_iceberg_file_schema(metadata,
                                              *_info->physical_schema,
                                              file_path,
-                                             resolved_metadata->original_logical_annotations);
+                                             original_logical_annotations);
     if (!checked.approved) {
       if (_info->profiles->counters) _info->profiles->counters->record(checked.reason);
       throw unsupported_physical_input(_info->contract_id, file_path, checked.reason, checked.text);
@@ -1175,7 +1276,7 @@ std::unique_ptr<scan_info> parquet_gpu_ingestible::build_file_scan_info(
     pruning_columns.insert(predicate.batch_index);
   if (!pruning_columns.empty() && !metadata.row_groups.empty()) {
     auto schema = sirius::io::parquet_helpers::extract_schema(
-      metadata, true, resolved_metadata->original_logical_annotations);
+      metadata, true, original_logical_annotations);
     for (auto d : pruning_columns) {
       if (d >= effective.names.size()) continue;  // virtual predicate, never footer-pruned
       auto found = std::find(schema.names.begin(), schema.names.end(), effective.names[d]);
@@ -1218,11 +1319,10 @@ std::unique_ptr<scan_info> parquet_gpu_ingestible::build_file_scan_info(
   }
   bool const disable_filter_pushdown = _plan->has_user_virtual_columns() || stats_filter_unsafe;
 
-  // Translate the filter for reader-side row-group pruning unless disabled. The
-  // translated cuDF AST must outlive filter_row_groups_with_stats below.
-  // Pushes _static_pushdown_expression, not the full predicate.
+  // Translate the filter for reader-side row-group pruning unless disabled or already GPU-pruned
+  // by Key Idea 3 (`prepruned_row_groups`).
   std::optional<gpu_expression_translator::translated_expression> ast_expression = std::nullopt;
-  if (_static_pushdown_expression && !stats_filter_unsafe) {
+  if (!prepruned_row_groups.has_value() && _static_pushdown_expression && !stats_filter_unsafe) {
     auto name_resolver = [this](duckdb::idx_t ref_index) -> std::string {
       return _plan->batch_column_name(ref_index);
     };
@@ -1232,8 +1332,6 @@ std::unique_ptr<scan_info> parquet_gpu_ingestible::build_file_scan_info(
     ast_expression = translator.translate_expression_with_names(*sirius_filter_ast, name_resolver);
     if (ast_expression) { opts.set_filter(ast_expression->back()); }
   }
-
-  hybrid_scan_reader reader(metadata, opts);
 
   // Per-file leaf-column selection for byte accounting. Pure-filter columns are
   // part of the decode working set but not the projected-column estimate.
@@ -1305,95 +1403,89 @@ std::unique_ptr<scan_info> parquet_gpu_ingestible::build_file_scan_info(
     }
   }
 
-  // flowcsd row_groups_total: every footer row group, once per file of this scan
-  // (this metadata scan runs once per file).
-  flowcsd::add_count(flowcsd::event_counter::row_groups_total, metadata.row_groups.size());
-  auto row_group_indices = reader.all_row_groups(opts);
-  // Virtual columns are not available to the reader, but physical footer pruning is.
-  if (ast_expression) {
-    auto const rgs_before = row_group_indices.size();
-    row_group_indices     = reader.filter_row_groups_with_stats(row_group_indices, opts, stream);
-    SIRIUS_LOG_DEBUG("[parquet_gpu_ingestible] Row group pruning {}: {} -> {} row group(s)",
-                     file_path,
-                     rgs_before,
-                     row_group_indices.size());
-  }
-
-  // Prune from null_count for the conjuncts cuDF could not take. `IS NULL`
-  // excludes a row group whose column has no nulls; `IS NOT NULL` excludes one
-  // that is entirely null. Both are exact, so this loses no matching rows.
-  //
-  // null_count is optional in the parquet spec — an absent value means unknown,
-  // never zero, so the row group is kept.
-  if (!_null_prune_predicates.empty() && !row_group_indices.empty()) {
-    struct resolved_predicate {
-      std::size_t chunk_index;
-      bool expects_null;
-    };
-    std::vector<resolved_predicate> resolved;
-    resolved.reserve(_null_prune_predicates.size());
-    for (auto const& pred : _null_prune_predicates) {
-      // Only a scalar top-level column qualifies. For anything nested, the leaf
-      // statistic counts repeated values or leaf-level nulls, neither of which
-      // is the top-level column's nullness -- pruning on it can drop row groups
-      // that do contain matching rows.
-      //
-      // The DECLARED type is what decides this, not the parquet encoding. A
-      // single leaf does not imply scalar (a one-field struct has one), and
-      // neither does a one-component path: legacy parquet allows a top-level
-      // REPEATED primitive, whose path is just the column name, and DuckDB
-      // surfaces that as a LIST.
-      auto const batch_index = static_cast<std::size_t>(pred.batch_index);
-      if (batch_index >= _plan->data_columns.size()) { continue; }
-      auto const primary_idx = _plan->data_columns[batch_index].primary_idx;
-      if (primary_idx >= _info->returned_types.size()) { continue; }
-      auto const& column_type = _info->returned_types[primary_idx];
-      // MAP is normalized to Sirius LIST by from_duckdb(). DuckDB UNION is not
-      // supported by that conversion, so it cannot reach this scan path.
-      if (column_type.id() == sirius::type_id::LIST || column_type.id() == sirius::type_id::ARRAY ||
-          column_type.id() == sirius::type_id::STRUCT) {
-        continue;
-      }
-
-      auto const& leaves = leaves_for(_plan->batch_column_name(pred.batch_index));
-      if (leaves.size() != 1) { continue; }
-      auto const chunk_index = leaves.front();
-      auto const& first_rg   = metadata.row_groups.front();
-      if (chunk_index >= first_rg.columns.size() ||
-          first_rg.columns[chunk_index].meta_data.path_in_schema.size() != 1) {
-        continue;
-      }
-      resolved.push_back({chunk_index, pred.expects_null});
+  std::vector<cudf::size_type> row_group_indices;
+  if (prepruned_row_groups.has_value()) {
+    row_group_indices = std::move(*prepruned_row_groups);
+  } else {
+    // flowcsd row_groups_total: every footer row group, once per file of this scan
+    // (this metadata scan runs once per file).
+    flowcsd::add_count(flowcsd::event_counter::row_groups_total, metadata.row_groups.size());
+    hybrid_scan_reader reader(metadata, opts);
+    row_group_indices = reader.all_row_groups(opts);
+    // Virtual columns are not available to the reader, but physical footer pruning is.
+    if (ast_expression) {
+      auto const rgs_before = row_group_indices.size();
+      row_group_indices     = reader.filter_row_groups_with_stats(row_group_indices, opts, stream);
+      SIRIUS_LOG_DEBUG("[parquet_gpu_ingestible] Row group pruning {}: {} -> {} row group(s)",
+                       file_path,
+                       rgs_before,
+                       row_group_indices.size());
     }
 
-    if (!resolved.empty()) {
-      auto const rgs_before = row_group_indices.size();
-      auto kept             = decltype(row_group_indices){};
-      kept.reserve(row_group_indices.size());
-      for (auto const rg_idx : row_group_indices) {
-        auto const& rg_meta = metadata.row_groups[static_cast<std::size_t>(rg_idx)];
-        bool keep           = true;
-        for (auto const& pred : resolved) {
-          if (pred.chunk_index >= rg_meta.columns.size()) { continue; }
-          auto const& null_count =
-            rg_meta.columns[pred.chunk_index].meta_data.statistics.null_count;
-          if (!null_count.has_value()) { continue; }
-          bool const provably_empty =
-            pred.expects_null ? (*null_count == 0) : (*null_count == rg_meta.num_rows);
-          if (provably_empty) {
-            keep = false;
-            break;
-          }
+    // Prune from null_count for the conjuncts cuDF could not take. `IS NULL`
+    // excludes a row group whose column has no nulls; `IS NOT NULL` excludes one
+    // that is entirely null. Both are exact, so this loses no matching rows.
+    //
+    // null_count is optional in the parquet spec — an absent value means unknown,
+    // never zero, so the row group is kept.
+    if (!_null_prune_predicates.empty() && !row_group_indices.empty()) {
+      struct resolved_predicate {
+        std::size_t chunk_index;
+        bool expects_null;
+      };
+      std::vector<resolved_predicate> resolved;
+      resolved.reserve(_null_prune_predicates.size());
+      for (auto const& pred : _null_prune_predicates) {
+        auto const batch_index = static_cast<std::size_t>(pred.batch_index);
+        if (batch_index >= _plan->data_columns.size()) { continue; }
+        auto const primary_idx = _plan->data_columns[batch_index].primary_idx;
+        if (primary_idx >= _info->returned_types.size()) { continue; }
+        auto const& column_type = _info->returned_types[primary_idx];
+        if (column_type.id() == sirius::type_id::LIST || column_type.id() == sirius::type_id::ARRAY ||
+            column_type.id() == sirius::type_id::STRUCT) {
+          continue;
         }
-        if (keep) { kept.push_back(rg_idx); }
+
+        auto const& leaves = leaves_for(_plan->batch_column_name(pred.batch_index));
+        if (leaves.size() != 1) { continue; }
+        auto const chunk_index = leaves.front();
+        auto const& first_rg   = metadata.row_groups.front();
+        if (chunk_index >= first_rg.columns.size() ||
+            first_rg.columns[chunk_index].meta_data.path_in_schema.size() != 1) {
+          continue;
+        }
+        resolved.push_back({chunk_index, pred.expects_null});
       }
-      row_group_indices = std::move(kept);
-      if (row_group_indices.size() != rgs_before) {
-        SIRIUS_LOG_DEBUG(
-          "[parquet_gpu_ingestible] null_count row group pruning {}: {} -> {} row group(s)",
-          file_path,
-          rgs_before,
-          row_group_indices.size());
+
+      if (!resolved.empty()) {
+        auto const rgs_before = row_group_indices.size();
+        auto kept             = decltype(row_group_indices){};
+        kept.reserve(row_group_indices.size());
+        for (auto const rg_idx : row_group_indices) {
+          auto const& rg_meta = metadata.row_groups[static_cast<std::size_t>(rg_idx)];
+          bool keep           = true;
+          for (auto const& pred : resolved) {
+            if (pred.chunk_index >= rg_meta.columns.size()) { continue; }
+            auto const& null_count =
+              rg_meta.columns[pred.chunk_index].meta_data.statistics.null_count;
+            if (!null_count.has_value()) { continue; }
+            bool const provably_empty =
+              pred.expects_null ? (*null_count == 0) : (*null_count == rg_meta.num_rows);
+            if (provably_empty) {
+              keep = false;
+              break;
+            }
+          }
+          if (keep) { kept.push_back(rg_idx); }
+        }
+        row_group_indices = std::move(kept);
+        if (row_group_indices.size() != rgs_before) {
+          SIRIUS_LOG_DEBUG(
+            "[parquet_gpu_ingestible] null_count row group pruning {}: {} -> {} row group(s)",
+            file_path,
+            rgs_before,
+            row_group_indices.size());
+        }
       }
     }
   }
@@ -1405,7 +1497,7 @@ std::unique_ptr<scan_info> parquet_gpu_ingestible::build_file_scan_info(
                                              effective,
                                              retained,
                                              _info->semantic_columns,
-                                             resolved_metadata->original_logical_annotations);
+                                             original_logical_annotations);
   if (_info->profiles->counters)
     _info->profiles->counters->record(profile.reason, profile.type_mismatches);
   profile.validation |= schema_validation;
@@ -1546,8 +1638,8 @@ std::unique_ptr<scan_info> parquet_gpu_ingestible::build_file_scan_info(
 
   auto out                     = std::make_unique<parquet_file_scan_info>();
   out->file_metadata           = file_metadata;
-  out->original_schema         = resolved_metadata->original_schema;
-  out->arrow_schema            = resolved_metadata->arrow_schema;
+  out->original_schema         = std::move(original_schema);
+  out->arrow_schema            = std::move(arrow_schema);
   out->file_path               = file_path;
   out->file_index              = file_index;
   out->datasource              = std::move(sirius_ds);
@@ -1670,16 +1762,18 @@ filtered_table parquet_gpu_ingestible::materialize_metadata_to_table(
   auto opts = *split.reader_options;
   if (all_slices_pruned) { opts.set_num_rows(0); }
 
-  // Key Idea 1: decode, filter, and project on the SmartSSD FPGAs; the four string-filter scans come back
-  // unfiltered with every scan column, so the GPU applies their LIKE/prefix residual as usual.
-  if (csd_fpga_enabled() && !all_slices_pruned) {
+  // Key Idea 1 / 2 / 3: decode, filter, and project on the SmartSSD FPGAs. Also handles the all-pruned zero-row
+  // fallback split directly without opening a host datasource (Key Idea 3 has `slice.datasource == nullptr`).
+  if (csd_fpga_enabled()) {
     rmm::device_async_resource_ref mr_ref(mem_space.get_default_allocator());
     std::vector<parquet_source> sources;
     sources.reserve(split.rg_slices.size());
     for (auto const& slice : split.rg_slices) {
-      sources.push_back(
-        parquet_source{slice.datasource, slice.file_metadata, slice.row_group_indices, slice.original_schema});
-      if (_info->profiles->counters) { _info->profiles->counters->reader_call(slice.file_path); }
+      sources.push_back(parquet_source{
+        slice.datasource, slice.file_metadata, slice.row_group_indices, slice.original_schema, slice.file_path});
+      if (!all_slices_pruned && _info->profiles->counters) {
+        _info->profiles->counters->reader_call(slice.file_path);
+      }
     }
     auto const table_name =
       std::filesystem::path(split.rg_slices.front().file_path).parent_path().filename().string();
@@ -1690,13 +1784,17 @@ filtered_table parquet_gpu_ingestible::materialize_metadata_to_table(
     } else {
       target_cols.reserve(_plan->output_layout.size());
       for (auto const& entry : _plan->output_layout) {
-        target_cols.push_back(_plan->data_columns.at(entry.idx).name);
+        if (entry.source == scan_plan::output_entry::DATA) {
+          target_cols.push_back(_plan->data_columns.at(entry.idx).name);
+        }
       }
     }
     auto table = materialize_csd_fpga(sources, target_cols, stream, mr_ref);
-    for (auto const& slice : split.rg_slices) {
-      if (_info->profiles->counters) {
-        _info->profiles->counters->parquet_phase(slice.file_path, false);
+    if (!all_slices_pruned) {
+      for (auto const& slice : split.rg_slices) {
+        if (_info->profiles->counters) {
+          _info->profiles->counters->parquet_phase(slice.file_path, false);
+        }
       }
     }
     auto const state = gpu_string_filter ? op::scan::filter_state::UNFILTERED

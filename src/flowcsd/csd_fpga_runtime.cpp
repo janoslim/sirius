@@ -57,12 +57,8 @@ constexpr std::uint32_t COMPACT_TILES_STATIC_TABLE = 2;  // job header bits [145
 constexpr std::uint32_t COMPACT_TILES_LEN_BP_RAW   = 3;  // job header bits [145:144]: loop-free Len-BP + raw tiles
 constexpr std::uint32_t COMPACT_TILES_V5_DELTA_FOR = 4;  // v5 `0xC7` tiles: Delta-FOR (job [145:144]=2) + ROM-FSST
 constexpr std::uint32_t COMPACT_TILES_V5_VALUE_FOR = 5;  // v5 `0xC7` tiles: Value-FOR (job [145:144]=1) + ROM-FSST
-constexpr std::size_t NUM_CARDS         = 8;
-
-// FPGA user functions of /mnt/dpu-olap/lake8/d0..d7 (serials S6FWNG0R600092, -286, -208, -094, -203, -202, -287, -292).
-constexpr std::array<char const*, NUM_CARDS> kCardBdfs = {
-  "0000:0d:00.1", "0000:1c:00.1", "0000:21:00.1", "0000:11:00.1",
-  "0000:18:00.1", "0000:6d:00.1", "0000:76:00.1", "0000:71:00.1"};
+constexpr std::size_t NUM_CARDS         = kSmartSsdFpgaBdfs.size();
+constexpr auto const& kCardBdfs         = kSmartSsdFpgaBdfs;
 constexpr char const* kLakePrefix = "/mnt/dpu-olap/lake8/d";
 
 // Job kinds and argument positions of the engine bitstream.
@@ -201,6 +197,18 @@ void append_fsst_table_beats(std::vector<Beat>& words)
   }
 }
 
+/// Page-aligned host memory that is freed with `free`; move-only so a vector of slots never frees it twice.
+struct HostBuffer {
+  std::uint8_t* data = nullptr;
+  HostBuffer() = default;
+  HostBuffer(HostBuffer&& other) noexcept : data(std::exchange(other.data, nullptr)) {}
+  HostBuffer& operator=(HostBuffer&&) = delete;
+  HostBuffer(HostBuffer const&)       = delete;
+  ~HostBuffer() { std::free(data); }
+};
+
+}  // namespace
+
 IndexRecord parse_index_record(std::uint32_t const* w)
 {
   IndexRecord r;
@@ -220,17 +228,33 @@ IndexRecord parse_index_record(std::uint32_t const* w)
   return r;
 }
 
-/// Page-aligned host memory that is freed with `free`; move-only so a vector of slots never frees it twice.
-struct HostBuffer {
-  std::uint8_t* data = nullptr;
-  HostBuffer() = default;
-  HostBuffer(HostBuffer&& other) noexcept : data(std::exchange(other.data, nullptr)) {}
-  HostBuffer& operator=(HostBuffer&&) = delete;
-  HostBuffer(HostBuffer const&)       = delete;
-  ~HostBuffer() { std::free(data); }
-};
-
-}  // namespace
+ScanStats parse_scan_summary(std::uint32_t const* main_summary, std::uint32_t const* chars_summary,
+                             std::string const& what)
+{
+  // The statistics beat is the second summary beat of the main drain; the chars drain's second beat only carries
+  // the magic, and its first word repeats the chars data beat count.
+  std::uint32_t const* stats_beat = main_summary + 16;
+  std::uint32_t const* chars_end  = chars_summary + 16;
+  ScanStats s;
+  s.engine_cycles     = get_u64(stats_beat, 0);
+  s.selected_rows     = get_u64(stats_beat, 2);
+  s.data_output_bytes = get_u64(stats_beat, 4);
+  s.dram_output_bytes = get_u64(stats_beat, 6);
+  std::uint64_t const records_word = get_u64(stats_beat, 8);
+  s.records           = records_word & 0xFFFFFFFFFFFFULL;
+  s.index_records     = std::uint32_t((records_word >> 48) & 0x1FF);
+  s.string_beats      = get_u64(stats_beat, 10);
+  s.main_data_beats   = stats_beat[12];
+  s.chars_data_beats  = stats_beat[13];
+  std::uint64_t const top = get_u64(stats_beat, 14);
+  s.error_code        = std::uint32_t(top & 0xFF);
+  if ((top >> 8) != SUMMARY_MAGIC || (get_u64(chars_end, 14) >> 8) != SUMMARY_MAGIC) {
+    fail("missing summary magic " + what);
+  }
+  if (s.error_code != 0) { fail("engine error code " + std::to_string(s.error_code) + " " + what); }
+  if (chars_summary[0] != s.chars_data_beats) { fail("chars stream beat count mismatch " + what); }
+  return s;
+}
 
 PreparedScanJobs prepare_scan_jobs(FileScanRequest const& request, std::uint32_t compact_tiles_mode)
 {
@@ -581,29 +605,9 @@ std::unique_ptr<FileScanResult> Runtime::scan(FileScanRequest const& request)
     NvtxRange const range("flowcsd::csd_fpga_to_host");
     slot.main_summary.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
     slot.chars_summary.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    std::uint32_t const* stats_beat = slot.main_summary_map + 16;
-    std::uint32_t const* chars_end  = slot.chars_summary_map + 16;
-    auto& s             = result->stats_;
-    s.engine_cycles     = get_u64(stats_beat, 0);
-    s.selected_rows     = get_u64(stats_beat, 2);
-    s.data_output_bytes = get_u64(stats_beat, 4);
-    s.dram_output_bytes = get_u64(stats_beat, 6);
-    std::uint64_t const records_word = get_u64(stats_beat, 8);
-    s.records           = records_word & 0xFFFFFFFFFFFFULL;
-    s.index_records     = std::uint32_t((records_word >> 48) & 0x1FF);
-    s.string_beats      = get_u64(stats_beat, 10);
-    s.main_data_beats   = stats_beat[12];
-    s.chars_data_beats  = stats_beat[13];
-    std::uint64_t const top = get_u64(stats_beat, 14);
-    s.error_code        = std::uint32_t(top & 0xFF);
-    if ((top >> 8) != SUMMARY_MAGIC || (get_u64(chars_end, 14) >> 8) != SUMMARY_MAGIC) {
-      fail("missing summary magic on card " + std::to_string(card_index) + " for " + request.path);
-    }
-    if (s.error_code != 0) {
-      fail("engine error code " + std::to_string(s.error_code) + " on card " + std::to_string(card_index) +
-           " for " + request.path);
-    }
-    if (slot.chars_summary_map[0] != s.chars_data_beats) { fail("chars stream beat count mismatch: " + request.path); }
+    result->stats_ = parse_scan_summary(slot.main_summary_map, slot.chars_summary_map,
+                                        "on card " + std::to_string(card_index) + " for " + request.path);
+    auto const& s  = result->stats_;
     std::uint64_t const main_bytes  = (s.main_data_beats + s.index_records) * BEAT_BYTES;
     std::uint64_t const chars_bytes = s.chars_data_beats * BEAT_BYTES;
     // `>=`, not `>`: the burst drain (engine_io_kernels.cpp, 2026-11-12) writes whole 4 KiB bursts and pads the last

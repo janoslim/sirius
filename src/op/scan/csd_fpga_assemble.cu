@@ -786,6 +786,27 @@ csd_tile_decoder::csd_tile_decoder(csd_tile_region const* regions,
   check_cuda_call(cudaMemsetAsync(error_.data(), 0, sizeof(std::uint32_t), stream_.get()), "tile error word");
 }
 
+csd_tile_decoder::csd_tile_decoder(rmm::device_uvector<csd_tile_region>&& device_regions,
+                                   std::size_t region_count,
+                                   std::size_t value_tiles,
+                                   std::size_t string_tiles,
+                                   ::cuda::stream_ref stream,
+                                   rmm::device_async_resource_ref mr,
+                                   bool v5_tiles)
+  : stream_(stream),
+    mr_(mr),
+    region_count_(region_count),
+    value_tiles_(value_tiles),
+    string_tiles_(string_tiles),
+    v5_tiles_(v5_tiles),
+    regions_(std::move(device_regions)),
+    tiles_(value_tiles + string_tiles, stream, mr),
+    string_tile_starts_(string_tiles + 1, stream, mr),
+    error_(1, stream, mr)
+{
+  check_cuda_call(cudaMemsetAsync(error_.data(), 0, sizeof(std::uint32_t), stream_.get()), "tile error word");
+}
+
 void csd_tile_decoder::locate_tiles()
 {
   if (region_count_ == 0) { return; }

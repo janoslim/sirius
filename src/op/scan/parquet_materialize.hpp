@@ -57,6 +57,8 @@ struct parquet_source {
   /// The footer's serialized schema before hybrid_scan_reader rewrites REQUIRED fields to OPTIONAL in
   /// @c metadata; the CSD FPGA path reads each column's repetition from it. Empty where nothing needs it.
   std::span<uint8_t const> original_schema{};
+  /// Explicit file path for routes where no host `sirius_datasource` is opened (Key Idea 3 GPU footer path).
+  std::string file_path{};
 };
 
 /// Column-chunk byte ranges a read fetches for @p row_group_indices, honoring
@@ -175,10 +177,41 @@ void require_same_parquet_schema(std::span<parquet_source const> sources);
 // FLOWCSD_CSD_CATALOG names board/csd_scan_catalog.txt (per query and table: the single-column predicates the
 // engine evaluates); FLOWCSD_QUERY names the running query (q1..q22). FLOWCSD_CSD_COMPACT=1 adds Key Idea 2: the
 // engine (a bitstream built with the compact-tile transcoder) sends the surviving rows as compact tiles and the
-// GPU unpacks them.
+// GPU unpacks them. FLOWCSD_CSD_KI3=1 adds Key Idea 3: the GPU starts the scan engine through the cards' BAR0
+// registers and moves its output into GPU memory with size-selected XDMA chains (flowcsd/csd_gpu_runtime.hpp; runs
+// only as root inside the snvme window).
 
 /// True when Key Idea 1 is on ($FLOWCSD_CSD_FPGA=1).
 [[nodiscard]] bool csd_fpga_enabled() noexcept;
+
+/// True when Key Idea 3 drives the cards from the GPU ($FLOWCSD_CSD_KI3=1; needs $FLOWCSD_CSD_FPGA=1).
+[[nodiscard]] bool csd_ki3_enabled() noexcept;
+
+/// True when Key Idea 3 reads and parses Parquet footers on the GPU ($FLOWCSD_CSD_KI3=1 and
+/// $FLOWCSD_CSD_KI3_HOST_FOOTER != 1).
+[[nodiscard]] bool csd_ki3_gpu_footer_enabled() noexcept;
+
+/// Result of Key Idea 3 GPU parallel footer reading, Thrift parsing, and row-group statistics pruning for one file.
+struct csd_ki3_planned_file {
+  std::shared_ptr<cudf::io::parquet::FileMetaData const> file_metadata;
+  std::vector<uint8_t> original_schema;
+  std::vector<uint8_t> original_logical_annotations;
+  std::size_t footer_byte_len = 0;
+  std::vector<cudf::size_type> retained_row_groups;
+};
+
+/// Scalar `IS [NOT] NULL` conjunct passed from `parquet_gpu_ingestible` to `csd_ki3_plan_table_files`.
+struct csd_ki3_null_predicate {
+  std::string column_name;
+  bool expects_null = false;
+};
+
+/// Key Idea 3 Step ①: read file tails via GPU NVMe (`QP_0`), parse Thrift `FileMetaData` (1 GPU thread/file),
+/// and prune row groups on `min_value`/`max_value`/`null_count` on the GPU (`0` host `pread`, `0` host Thrift).
+[[nodiscard]] std::vector<csd_ki3_planned_file> csd_ki3_plan_table_files(
+  std::vector<std::string> const& file_paths,
+  std::vector<std::string> const& target_column_names,
+  std::vector<csd_ki3_null_predicate> const& null_predicates);
 
 /// Open the eight SmartSSD FPGAs once per process: load the bitstream (a no-op when it is already programmed),
 /// allocate the card buffers, and pin the output memory. Sirius calls this at extension load; later calls return.

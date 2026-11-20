@@ -713,6 +713,7 @@ void validate_split_for_gpu(scan_contract_id expected,
   auto dependencies = split.dependencies();
   if (certificates.size() != dependencies.size()) fail("non-parallel dependencies");
   auto same_source = [](auto const& a, auto const& b) {
+    if (!a && !b && csd_ki3_gpu_footer_enabled()) { return true; }
     return a && b && &a->get_io_object() == &b->get_io_object();
   };
   auto coverage = [&](std::size_t i, later_check_set checks) {
