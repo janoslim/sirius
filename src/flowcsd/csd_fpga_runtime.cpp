@@ -55,6 +55,8 @@ constexpr unsigned KERNEL_TIMEOUT_MS    = 60000;
 constexpr std::size_t MAX_INTERVALS     = 32;
 constexpr std::uint32_t COMPACT_TILES_STATIC_TABLE = 2;  // job header bits [145:144]: tiles with the static table
 constexpr std::uint32_t COMPACT_TILES_LEN_BP_RAW   = 3;  // job header bits [145:144]: loop-free Len-BP + raw tiles
+constexpr std::uint32_t COMPACT_TILES_V5_DELTA_FOR = 4;  // v5 `0xC7` tiles: Delta-FOR (job [145:144]=2) + ROM-FSST
+constexpr std::uint32_t COMPACT_TILES_V5_VALUE_FOR = 5;  // v5 `0xC7` tiles: Value-FOR (job [145:144]=1) + ROM-FSST
 constexpr std::size_t NUM_CARDS         = 8;
 
 // FPGA user functions of /mnt/dpu-olap/lake8/d0..d7 (serials S6FWNG0R600092, -286, -208, -094, -203, -202, -287, -292).
@@ -88,11 +90,14 @@ std::string request_as_plan(FileScanRequest const& request)
     text += "rowgroup_start " + std::to_string(rg.row_group) + " " + std::to_string(rg.rows) + "\n";
     for (auto const& c : rg.chunks) {
       char const* type = c.type == PhysicalType::INT32 ? "INT32" : (c.type == PhysicalType::INT64 ? "INT64" : "BYTE_ARRAY");
+      char const* role = c.bitmap_mode == 1 ? " bitmap_load "
+                       : c.bitmap_mode == 2 ? " bitmap_and "
+                                            : (c.predicate ? " predicate " : " project ");
+      std::uint64_t const bytes_out = c.bitmap_mode != 0 ? (((c.rows + 7) / 8 + 63) / 64 * 64) : c.bytes;
       text += "chunk " + std::to_string(c.chunk_id) + " " + std::to_string(c.row_group) + " " + std::to_string(c.rows) +
               " chunk" + std::to_string(c.chunk_id) + " " + type + (c.snappy ? " SNAPPY " : " UNCOMPRESSED ") +
               std::to_string(c.max_definition_level) + " " + std::to_string(c.file_offset) + " " +
-              std::to_string(c.bytes) + (c.predicate ? " predicate " : " project ") +
-              std::to_string(c.intervals.size());
+              std::to_string(bytes_out) + role + std::to_string(c.intervals.size());
       for (auto const& iv : c.intervals) { text += " " + std::to_string(iv.low) + " " + std::to_string(iv.high); }
       text += "\n";
     }
@@ -130,21 +135,19 @@ std::uint64_t get_u64(std::uint32_t const* words, int word)
 std::uint64_t round_down(std::uint64_t v, std::uint64_t a) { return v / a * a; }
 std::uint64_t round_up(std::uint64_t v, std::uint64_t a) { return (v + a - 1) / a * a; }
 
-/// A 4 KiB-aligned file range and where it lands in the slot's input buffer.
-struct Extent {
-  std::uint64_t file_start = 0, file_end = 0, buffer_offset = 0;
-};
+using Extent = PreparedScanJobs::Extent;
 
-/// Merge the aligned ranges of all chunks (a column may appear as predicate and projection) and place them back to
-/// back in the input buffer.
+/// Merge the 4 KiB-aligned file ranges of all column chunks (host-staged external bitmaps live after the extents).
 std::vector<Extent> plan_extents(FileScanRequest const& request)
 {
   std::vector<Extent> ranges;
   for (auto const& rg : request.row_groups) {
     for (auto const& chunk : rg.chunks) {
-      if (chunk.bytes == 0) { continue; }
+      if (chunk.bitmap_mode != 0 && !chunk.external_bitmap.empty()) { continue; }
+      std::uint64_t const span = chunk.bitmap_mode != 0 ? round_up((chunk.rows + 7) / 8, BEAT_BYTES) : chunk.bytes;
+      if (span == 0) { continue; }
       ranges.push_back({round_down(chunk.file_offset, FILE_ALIGNMENT),
-                        round_up(chunk.file_offset + chunk.bytes, FILE_ALIGNMENT), 0});
+                        round_up(chunk.file_offset + span, FILE_ALIGNMENT), 0});
     }
   }
   std::sort(ranges.begin(), ranges.end(),
@@ -198,59 +201,6 @@ void append_fsst_table_beats(std::vector<Beat>& words)
   }
 }
 
-/// Job words of one file (symbol-table beats for compact tiles, then headers and interval beats) and the number of
-/// words the feeder walks as jobs. The feeder forwards a symbol-table beat as one job word (its kind bits are 0).
-std::vector<Beat> build_job_words(FileScanRequest const& request, std::vector<Extent> const& extents,
-                                  std::uint32_t compact_tiles_mode, unsigned& job_count)
-{
-  std::vector<Beat> words;
-  if (compact_tiles_mode == COMPACT_TILES_STATIC_TABLE) { append_fsst_table_beats(words); }
-  job_count  = unsigned(words.size());
-  bool first = true;
-  auto header = [&](std::uint32_t kind, std::uint32_t row_group, std::uint64_t rows) {
-    Beat beat{};
-    set_bits(beat, 0, 2, kind);
-    set_bits(beat, 2, 32, row_group);
-    set_bits(beat, 34, 32, rows);
-    set_bits(beat, 142, 1, 1);              // emit output beats (Mode 1)
-    set_bits(beat, 143, 1, first ? 1 : 0);  // reset the statistics at the first job
-    set_bits(beat, 144, 2, compact_tiles_mode);
-    first = false;
-    ++job_count;
-    return beat;
-  };
-  for (auto const& rg : request.row_groups) {
-    words.push_back(header(JOB_ROW_GROUP_START, rg.row_group, rg.rows));
-    for (auto const& chunk : rg.chunks) {
-      if (chunk.intervals.size() > MAX_INTERVALS) { fail("more than 32 intervals in " + request.path); }
-      if (chunk.predicate == chunk.intervals.empty()) {
-        fail("predicate chunks need intervals, projected chunks none: " + request.path);
-      }
-      Beat beat = header(JOB_CHUNK, rg.row_group, chunk.rows);
-      set_bits(beat, 66, 32, chunk.chunk_id);
-      set_bits(beat, 98, 32, chunk.bytes);
-      set_bits(beat, 130, 2, std::uint32_t(chunk.type));
-      set_bits(beat, 132, 1, chunk.snappy ? 1 : 0);
-      set_bits(beat, 133, 2, chunk.max_definition_level);
-      set_bits(beat, 135, 1, chunk.predicate ? 1 : 0);
-      set_bits(beat, 136, 6, chunk.intervals.size());
-      set_bits(beat, 192, 64, chunk.bytes ? buffer_address(extents, chunk.file_offset) : 0);
-      words.push_back(beat);
-      for (std::size_t first_iv = 0; first_iv < chunk.intervals.size(); first_iv += 4) {
-        Beat iv{};
-        for (std::size_t k = 0; k < 4 && first_iv + k < chunk.intervals.size(); ++k) {
-          set_bits(iv, int(128 * k), 64, std::uint64_t(chunk.intervals[first_iv + k].low));
-          set_bits(iv, int(128 * k + 64), 64, std::uint64_t(chunk.intervals[first_iv + k].high));
-        }
-        words.push_back(iv);
-      }
-    }
-    words.push_back(header(JOB_ROW_GROUP_END, rg.row_group, rg.rows));
-  }
-  words.push_back(header(JOB_SCAN_END, 0, 0));
-  return words;
-}
-
 IndexRecord parse_index_record(std::uint32_t const* w)
 {
   IndexRecord r;
@@ -281,6 +231,104 @@ struct HostBuffer {
 };
 
 }  // namespace
+
+PreparedScanJobs prepare_scan_jobs(FileScanRequest const& request, std::uint32_t compact_tiles_mode)
+{
+  PreparedScanJobs plan;
+  plan.extents       = plan_extents(request);
+  plan.extents_bytes = plan.extents.empty()
+                         ? 0
+                         : plan.extents.back().buffer_offset + (plan.extents.back().file_end - plan.extents.back().file_start);
+  std::uint64_t bm_cursor = round_up(plan.extents_bytes, BEAT_BYTES);
+
+  if (compact_tiles_mode == COMPACT_TILES_STATIC_TABLE) { append_fsst_table_beats(plan.job_words); }
+  // v5 modes 4/5 use fixed ROM-FSST tables in hardware and map to job header bits [145:144] = 2 (Delta) or 1 (Value).
+  std::uint32_t const header_compact_mode =
+    compact_tiles_mode == COMPACT_TILES_V5_DELTA_FOR
+      ? 2u
+      : (compact_tiles_mode == COMPACT_TILES_V5_VALUE_FOR ? 1u : compact_tiles_mode);
+  plan.job_count = unsigned(plan.job_words.size());
+  bool first     = true;
+  auto header    = [&](std::uint32_t kind, std::uint32_t row_group, std::uint64_t rows) {
+    Beat beat{};
+    set_bits(beat, 0, 2, kind);
+    set_bits(beat, 2, 32, row_group);
+    set_bits(beat, 34, 32, rows);
+    set_bits(beat, 142, 1, 1);              // emit output beats (Mode 1)
+    set_bits(beat, 143, 1, first ? 1 : 0);  // reset the statistics at the first job
+    set_bits(beat, 144, 2, header_compact_mode);
+    first = false;
+    ++plan.job_count;
+    return beat;
+  };
+
+  for (auto const& rg : request.row_groups) {
+    plan.job_words.push_back(header(JOB_ROW_GROUP_START, rg.row_group, rg.rows));
+    for (auto const& chunk : rg.chunks) {
+      if (chunk.bitmap_mode > 2) { fail("invalid bitmap_mode in " + request.path); }
+      if (chunk.intervals.size() > MAX_INTERVALS) { fail("more than 32 intervals in " + request.path); }
+
+      Beat beat = header(JOB_CHUNK, rg.row_group, chunk.rows);
+      set_bits(beat, 66, 32, chunk.chunk_id);
+
+      if (chunk.bitmap_mode != 0) {
+        if (!chunk.intervals.empty()) { fail("external bitmap chunk cannot carry intervals: " + request.path); }
+        std::uint64_t const needed_bytes  = (chunk.rows + 7) / 8;
+        std::uint64_t const aligned_bytes = round_up(needed_bytes, BEAT_BYTES);
+        std::uint64_t chunk_addr          = 0;
+        if (!chunk.external_bitmap.empty()) {
+          if (chunk.external_bitmap.size() < needed_bytes) {
+            fail("external_bitmap shorter than ceil(rows / 8) in " + request.path);
+          }
+          chunk_addr = bm_cursor;
+          bm_cursor += aligned_bytes;
+          plan.bitmaps.push_back({chunk_addr, aligned_bytes,
+                                  std::vector<std::uint8_t>(chunk.external_bitmap.begin(),
+                                                            chunk.external_bitmap.begin() + needed_bytes)});
+        } else if (aligned_bytes != 0) {
+          if (chunk.file_offset % BEAT_BYTES != 0) {
+            fail("file-backed external bitmap offset must be 64 B-aligned: " + request.path);
+          }
+          chunk_addr = buffer_address(plan.extents, chunk.file_offset);
+        }
+        set_bits(beat, 98, 32, aligned_bytes);
+        set_bits(beat, 130, 2, std::uint32_t(PhysicalType::BYTE_ARRAY));
+        set_bits(beat, 132, 1, 0);
+        set_bits(beat, 133, 2, 0);
+        set_bits(beat, 135, 1, 1);
+        set_bits(beat, 136, 6, 0);
+        set_bits(beat, 146, 2, chunk.bitmap_mode);
+        set_bits(beat, 192, 64, chunk_addr);
+        plan.job_words.push_back(beat);
+      } else {
+        if (chunk.predicate == chunk.intervals.empty()) {
+          fail("predicate chunks need intervals, projected chunks none: " + request.path);
+        }
+        set_bits(beat, 98, 32, chunk.bytes);
+        set_bits(beat, 130, 2, std::uint32_t(chunk.type));
+        set_bits(beat, 132, 1, chunk.snappy ? 1 : 0);
+        set_bits(beat, 133, 2, chunk.max_definition_level);
+        set_bits(beat, 135, 1, chunk.predicate ? 1 : 0);
+        set_bits(beat, 136, 6, chunk.intervals.size());
+        set_bits(beat, 146, 2, 0);
+        set_bits(beat, 192, 64, chunk.bytes ? buffer_address(plan.extents, chunk.file_offset) : 0);
+        plan.job_words.push_back(beat);
+        for (std::size_t first_iv = 0; first_iv < chunk.intervals.size(); first_iv += 4) {
+          Beat iv{};
+          for (std::size_t k = 0; k < 4 && first_iv + k < chunk.intervals.size(); ++k) {
+            set_bits(iv, int(128 * k), 64, std::uint64_t(chunk.intervals[first_iv + k].low));
+            set_bits(iv, int(128 * k + 64), 64, std::uint64_t(chunk.intervals[first_iv + k].high));
+          }
+          plan.job_words.push_back(iv);
+        }
+      }
+    }
+    plan.job_words.push_back(header(JOB_ROW_GROUP_END, rg.row_group, rg.rows));
+  }
+  plan.job_words.push_back(header(JOB_SCAN_END, 0, 0));
+  plan.total_input_bytes = bm_cursor;
+  return plan;
+}
 
 struct Runtime::Impl {
   struct Slot {
@@ -424,19 +472,19 @@ std::unique_ptr<FileScanResult> Runtime::scan(FileScanRequest const& request)
   int const card_index = card_of(request.path);
   auto& card           = impl_->cards[std::size_t(card_index)];
 
-  // 1. Job words and input extents.
-  auto const extents = plan_extents(request);
-  std::uint64_t const input_bytes = extents.empty() ? 0 : extents.back().buffer_offset +
-                                                            (extents.back().file_end - extents.back().file_start);
+  // 1. Job words, file extents, and 64 B-aligned staged external bitmaps.
+  std::uint32_t const mode = options.compact_tiles_mode != 0
+                               ? options.compact_tiles_mode
+                               : (options.compact_tiles ? COMPACT_TILES_STATIC_TABLE : 0);
+  auto const prepared      = prepare_scan_jobs(request, mode);
+  auto const& extents      = prepared.extents;
+  auto const input_bytes   = prepared.total_input_bytes;
+  auto const job_count     = prepared.job_count;
+  auto const& job_words    = prepared.job_words;
   if (input_bytes > options.input_slot_bytes) {
     fail(request.path + " needs " + std::to_string(input_bytes) + " input bytes, the slot holds " +
          std::to_string(options.input_slot_bytes));
   }
-  unsigned job_count = 0;
-  std::uint32_t const mode = options.compact_tiles_mode != 0
-                               ? options.compact_tiles_mode
-                               : (options.compact_tiles ? COMPACT_TILES_STATIC_TABLE : 0);
-  auto const job_words = build_job_words(request, extents, mode, job_count);
   if (job_words.size() * sizeof(Beat) > JOB_SLOT_BYTES) { fail("job words exceed the job buffer: " + request.path); }
 
   // 2. A free buffer set of the card.
@@ -486,6 +534,14 @@ std::unique_ptr<FileScanResult> Runtime::scan(FileScanRequest const& request)
       }
     }
     ::close(fd);
+    if (!prepared.bitmaps.empty()) {
+      for (auto const& bm : prepared.bitmaps) {
+        std::memset(slot.input_map + bm.buffer_offset, 0, bm.aligned_bytes);
+        std::memcpy(slot.input_map + bm.buffer_offset, bm.raw_bytes.data(), bm.raw_bytes.size());
+      }
+      std::uint64_t const bm_region = prepared.total_input_bytes - prepared.extents_bytes;
+      slot.input.sync(XCL_BO_SYNC_BO_TO_DEVICE, bm_region, prepared.extents_bytes);
+    }
     std::memcpy(slot.jobs_map, job_words.data(), job_words.size() * sizeof(Beat));
     slot.jobs.sync(XCL_BO_SYNC_BO_TO_DEVICE, job_words.size() * sizeof(Beat), 0);
     // Arm the summaries so a kernel that never finishes cannot pass for one that did.

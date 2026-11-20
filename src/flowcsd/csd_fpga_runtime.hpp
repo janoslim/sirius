@@ -19,6 +19,7 @@
  */
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -47,7 +48,9 @@ struct ChunkJob {
   std::uint32_t max_definition_level = 0;
   std::uint64_t file_offset = 0;  ///< first byte of the chunk (its dictionary page if it has one)
   std::uint64_t bytes = 0;        ///< total compressed size of the chunk
-  bool predicate = false;         ///< true: evaluate `intervals` into the row-group bit-vector
+  bool predicate = false;         ///< true: evaluate `intervals` (or external bitmap) into the row-group bit-vector
+  std::uint8_t bitmap_mode = 0;   ///< 0: column chunk, 1: external bitmap LOAD, 2: external bitmap AND
+  std::vector<std::uint8_t> external_bitmap;  ///< host-side bitmap (placed 64 B-aligned in card DRAM after extents)
   std::vector<Interval> intervals;
 };
 
@@ -138,7 +141,7 @@ class Runtime {
     /// (csd_fsst_static_table.hpp) into the transcoder before every scan. Needs a bitstream built with the
     /// transcoder; a Key Idea 1 bitstream answers with an engine error code. Set it with `use_compact_tiles()`.
     bool compact_tiles             = false;
-    std::uint32_t compact_tiles_mode = 0;  ///< 0: raw rows, 2: static FSST tiles, 3: loop-free Len-BP+raw tiles
+    std::uint32_t compact_tiles_mode = 0;  ///< 0: raw rows, 2: v3 static FSST, 3: v3 Len-BP+raw, 4: v5 Delta-FOR+ROM-FSST, 5: v5 Value-FOR+ROM-FSST
     // Sizes cover every SF100 Q1-Q22 file scan: the largest input is 143,269,888 B (customer) and the largest chars
     // output 130,509,632 B (q10 customer); 128 MiB input and 64 MiB chars slots failed 81 of 7,709 file scans in the
     // 2026-11-11 board check. Per card: 4 x (256 + 128 + 256) MiB = 2.5 GiB of the 4 GiB DRAM (P2P BAR is 8 GiB).
@@ -152,6 +155,9 @@ class Runtime {
     ///     SF100 Q1-Q22 file output 196,127,788 B, q10 customer, from the model run of that mode).
     ///   mode 3 (Len-BP + raw tiles): 512 MiB main + 16 MiB chars. PROVISIONAL, NOT MEASURED: no SF100 model run
     ///     of mode 3 exists yet. An output that does not fit stops the scan with an error (see `scan`).
+    ///   mode 4 / 5 (`lightweight_integrated_kernel` v5 `0xC7` tiles: Delta-FOR `4` or Value-FOR `5`, Dict-BP, ROM-FSST):
+    ///     256 MiB main + 128 MiB chars; ROM-FSST tables are baked into the bitstream, so no symbol-table job beats
+    ///     are sent.
     void use_compact_tiles(std::uint32_t mode = 2)
     {
       compact_tiles      = (mode != 0);
@@ -183,5 +189,27 @@ class Runtime {
   void release(int card, int slot);
   std::unique_ptr<Impl> impl_;
 };
+
+/// Prepared job descriptor stream and card-DRAM input layout of one FileScanRequest (shared by `Runtime::scan` and
+/// offline descriptor byte-verification in `csd_board_check`).
+struct PreparedScanJobs {
+  struct Extent {
+    std::uint64_t file_start = 0, file_end = 0, buffer_offset = 0;
+  };
+  struct StagedBitmap {
+    std::uint64_t buffer_offset = 0;
+    std::uint64_t aligned_bytes = 0;
+    std::vector<std::uint8_t> raw_bytes;
+  };
+  std::vector<Extent> extents;
+  std::vector<StagedBitmap> bitmaps;
+  std::uint64_t extents_bytes = 0;
+  std::uint64_t total_input_bytes = 0;
+  unsigned job_count = 0;
+  std::vector<std::array<std::uint32_t, 16>> job_words;
+};
+
+/// Build the 64-byte job descriptor beats and 64 B-aligned input buffer addresses for @p request.
+[[nodiscard]] PreparedScanJobs prepare_scan_jobs(FileScanRequest const& request, std::uint32_t compact_tiles_mode);
 
 }  // namespace sirius::flowcsd::csd

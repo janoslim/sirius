@@ -1433,6 +1433,8 @@ std::uint32_t csd_compact_mode() noexcept
   if (env == nullptr || *env == '\0' || std::string_view(env) == "0") { return 0; }
   if (std::string_view(env) == "1" || std::string_view(env) == "2") { return 2; }
   if (std::string_view(env) == "3") { return 3; }
+  if (std::string_view(env) == "4") { return 4; }
+  if (std::string_view(env) == "5") { return 5; }
   return 0;
 }
 
@@ -1511,13 +1513,21 @@ void csd_decode_compact_regions(std::vector<csd_placed_region> const& placed,
     auto const& r    = *p.record;
     bool const text  = types[p.column].id() == cudf::type_id::STRING;
     auto const* base = static_cast<std::uint8_t const*>(outputs[p.source].main.data()) + r.main_offset;
-    // A dictionary region starts with its entries (4 or 8 B each); the tiles follow.
-    std::uint64_t const dict_bytes = r.kind == csd::REGION_DICT ? std::uint64_t(r.dict_entries) * r.width : 0;
-    if (r.main_bytes < dict_bytes || r.chars_bytes != 0) { csd_fail(names[p.column] + ": malformed compact region"); }
+    // A dictionary region starts with its entries (4 or 8 B each, or 4 B end offsets for string dicts); tiles follow.
+    bool const v5_tiles          = csd_compact_mode() >= 4;
+    std::uint64_t const entry_bytes = (text && v5_tiles) ? 4 : r.width;
+    std::uint64_t const dict_bytes  = r.kind == csd::REGION_DICT ? std::uint64_t(r.dict_entries) * entry_bytes : 0;
+    if (r.main_bytes < dict_bytes || (!v5_tiles && r.chars_bytes != 0) ||
+        (v5_tiles && (!text || r.kind != csd::REGION_DICT) && r.chars_bytes != 0)) {
+      csd_fail(names[p.column] + ": malformed compact region");
+    }
     csd_tile_region region;
     region.tiles         = base + dict_bytes;
     region.tile_bytes    = r.main_bytes - dict_bytes;
     region.dict          = base;
+    region.chars_dict    = (text && r.kind == csd::REGION_DICT && r.chars_bytes != 0)
+                             ? static_cast<std::uint8_t const*>(outputs[p.source].chars.data()) + r.chars_offset
+                             : nullptr;
     region.dict_entries  = r.dict_entries;
     region.kind          = r.kind;
     region.width         = r.width;
@@ -1548,7 +1558,8 @@ void csd_decode_compact_regions(std::vector<csd_placed_region> const& placed,
   column_first_tiles.push_back(tiles - value_tiles);
   if (tiles >= std::uint64_t(std::numeric_limits<std::int32_t>::max())) { csd_fail("too many compact tiles in one split"); }
 
-  csd_tile_decoder decoder(regions.data(), regions.size(), value_tiles, tiles - value_tiles, stream, mr);
+  csd_tile_decoder decoder(
+    regions.data(), regions.size(), value_tiles, tiles - value_tiles, stream, mr, csd_compact_mode() >= 4);
   decoder.locate_tiles();
   decoder.decode_value_tiles();
   if (!string_columns.empty()) {
@@ -1741,7 +1752,8 @@ std::unique_ptr<cudf::table> materialize_csd_fpga(std::span<parquet_source const
       if (r.kind == csd::REGION_DICT && (r.flags & csd::FLAG_PLAIN_VALUES)) {
         csd_fail(unique_cols[u] + ": dictionary chunk with plain pages in " + path_of(sources[s]));
       }
-      if (text ? !(r.kind == csd::REGION_STRING) : !(r.kind == csd::REGION_FIXED || r.kind == csd::REGION_DICT)) {
+      if (text ? !(r.kind == csd::REGION_STRING || (compact && r.kind == csd::REGION_DICT && r.width == 0))
+               : !(r.kind == csd::REGION_FIXED || r.kind == csd::REGION_DICT)) {
         csd_fail(unique_cols[u] + ": region kind " + std::to_string(r.kind) + " does not fit its cuDF type");
       }
       if (!text && r.width != cudf::size_of(types[u])) {

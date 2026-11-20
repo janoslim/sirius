@@ -43,17 +43,18 @@ constexpr std::uint64_t CSD_TILE_ROWS = 1024;  ///< rows of every compact tile e
 
 /// One compact region (Key Idea 2) and where its rows land in the split's output column.
 struct csd_tile_region {
-  std::uint8_t const* tiles  = nullptr;  ///< device: the region's first tile (after its dictionary entries)
-  std::uint64_t tile_bytes   = 0;        ///< bytes of all tiles of the region
-  std::uint8_t const* dict   = nullptr;  ///< device: dictionary entries (dictionary regions)
-  std::uint64_t dict_entries = 0;
-  std::uint32_t kind         = 0;        ///< 1 fixed-width values, 2 dictionary codes, 3 strings
-  std::uint32_t width        = 0;        ///< fixed / dictionary: value width, 4 or 8 bytes
-  std::uint64_t elements     = 0;        ///< rows of all tiles
-  std::uint64_t first_tile   = 0;        ///< the region's first tile in the split's tile list
-  void* dst                  = nullptr;  ///< fixed / dictionary: column data; string: int32 offsets column
-  std::uint64_t dst_row      = 0;        ///< first output row of the region
-  std::uint32_t string_column = 0;       ///< string regions: which `csd_string_column` the tiles write to
+  std::uint8_t const* tiles      = nullptr;  ///< device: the region's first tile (after its dictionary entries)
+  std::uint64_t tile_bytes       = 0;        ///< bytes of all tiles of the region
+  std::uint8_t const* dict       = nullptr;  ///< device: dictionary entries (dictionary regions)
+  std::uint8_t const* chars_dict = nullptr;  ///< device: v5 string-dictionary character bytes (`chars` stream)
+  std::uint64_t dict_entries     = 0;
+  std::uint32_t kind             = 0;        ///< 1 fixed-width values, 2 dictionary codes, 3 strings
+  std::uint32_t width            = 0;        ///< fixed / dictionary: value width, 4 or 8 bytes (0 = string dict)
+  std::uint64_t elements         = 0;        ///< rows of all tiles
+  std::uint64_t first_tile       = 0;        ///< the region's first tile in the split's tile list
+  void* dst                      = nullptr;  ///< fixed / dictionary: column data; string: int32 offsets column
+  std::uint64_t dst_row          = 0;        ///< first output row of the region
+  std::uint32_t string_column    = 0;        ///< string regions: which `csd_string_column` the tiles write to
 };
 
 /// One tile of the split's tile list, as `locate_tiles` finds it. `src` is null if its region's tiles are malformed.
@@ -77,12 +78,14 @@ class csd_tile_decoder {
   static void initialize();
 
   /// @p regions lists the value regions first, then the string regions grouped by output column.
+  /// When @p v5_tiles is true, expect v5 `0xC7` 32-lane warp tiles (`lightweight_tile_transcoder`); otherwise v3/v4.
   csd_tile_decoder(csd_tile_region const* regions,
                    std::size_t region_count,
                    std::size_t value_tiles,
                    std::size_t string_tiles,
                    ::cuda::stream_ref stream,
-                   rmm::device_async_resource_ref mr);
+                   rmm::device_async_resource_ref mr,
+                   bool v5_tiles = false);
 
   /// Walk every region's tile headers and record where each tile starts; malformed tiles raise the error code.
   void locate_tiles();
@@ -100,6 +103,7 @@ class csd_tile_decoder {
   ::cuda::stream_ref stream_;
   rmm::device_async_resource_ref mr_;
   std::size_t region_count_, value_tiles_, string_tiles_;
+  bool v5_tiles_ = false;
   rmm::device_uvector<csd_tile_region> regions_;
   rmm::device_uvector<csd_tile_ref> tiles_;
   rmm::device_uvector<std::uint64_t> string_tile_starts_;  ///< decoded bytes before each string tile (+ the total)

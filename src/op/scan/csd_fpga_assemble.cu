@@ -21,6 +21,7 @@
 #include "op/scan/csd_fpga_assemble.hpp"
 
 #include "flowcsd/csd_fsst_static_table.hpp"
+#include "flowcsd/csd_rom_fsst_v5_table.hpp"
 
 #include <rmm/exec_policy.hpp>
 
@@ -411,9 +412,309 @@ void check_cuda_call(cudaError_t status, char const* what)
   }
 }
 
-// The static FSST table on the device (process lifetime): symbol bytes and lengths by code.
-std::uint64_t* g_symbol_bytes  = nullptr;
-std::uint8_t* g_symbol_lengths = nullptr;
+// The static FSST table on the device (process lifetime): symbol bytes and lengths by code (v3/v4 and v5 ROM-FSST).
+std::uint64_t* g_symbol_bytes     = nullptr;
+std::uint8_t* g_symbol_lengths    = nullptr;
+std::uint64_t* g_v5_symbol_bytes  = nullptr;
+std::uint8_t* g_v5_symbol_lengths = nullptr;
+
+// ── Key Idea 2 v5 (`0xC7` 32-lane warp tiles) ───────────────────────────────────────────────────────
+constexpr std::uint32_t TILE_V5_MAGIC      = 0xC7;
+constexpr std::uint32_t BEAT_BYTES_V5      = 64;
+constexpr std::uint32_t MODE_V5_VALUE_FOR  = 0, MODE_V5_DELTA_FOR = 1, MODE_V5_DICT_BP = 2, MODE_V5_ROM_FSST = 3;
+
+struct tile_v5_header {
+  std::uint32_t magic;
+  std::uint32_t mode;
+  std::uint32_t width_b;
+  std::uint32_t width_clen;
+  std::uint32_t rows;
+  std::uint32_t code_beats;
+  std::uint64_t base_b;
+  std::uint64_t second_word;
+};
+
+__device__ tile_v5_header read_v5_header(std::uint32_t const* w)
+{
+  std::uint32_t const w0 = w[0], w1 = w[1];
+  tile_v5_header h;
+  h.magic       = w0 & 0xFFu;
+  h.mode        = (w0 >> 8) & 0x3u;
+  h.width_b     = (w0 >> 16) & 0x7Fu;
+  h.width_clen  = (w0 >> 24) & 0x7Fu;
+  h.rows        = w1 & 0xFFFFu;
+  h.code_beats  = w1 >> 16;
+  h.base_b      = std::uint64_t(w[2]) | (std::uint64_t(w[3]) << 32);
+  h.second_word = std::uint64_t(w[4]) | (std::uint64_t(w[5]) << 32);
+  return h;
+}
+
+/// Unpack row `row` (`0..1023`) from a 32-lane v5 half-warp pass starting at `pass` (`2 * width` 64-byte beats).
+__device__ std::uint64_t unpack_v5_lane(std::uint32_t const* pass, std::uint32_t row, std::uint32_t width)
+{
+  if (width == 0) { return 0; }
+  std::uint32_t const lane     = row & 31u;
+  std::uint32_t const group    = row >> 5;
+  std::uint32_t const bit_pos  = group * width;
+  std::uint32_t const word_idx = bit_pos >> 5;
+  std::uint32_t const bit_off  = bit_pos & 31u;
+  // Lane `0..15` resides in beat `2*w` (`+32*w + lane`), lane `16..31` in beat `2*w+1` (`+32*w + lane`).
+  std::uint64_t val            = std::uint64_t(pass[32u * word_idx + lane]) >> bit_off;
+  std::uint32_t have           = 32u - bit_off;
+  if (have < width && word_idx + 1u < width) {
+    val |= std::uint64_t(pass[32u * (word_idx + 1u) + lane]) << have;
+    have += 32u;
+  }
+  if (have < width && word_idx + 2u < width) {
+    val |= std::uint64_t(pass[32u * (word_idx + 2u) + lane]) << have;
+  }
+  return width >= 64u ? val : (val & ((std::uint64_t(1) << width) - 1u));
+}
+
+__global__ void locate_tiles_v5_kernel(csd_tile_region const* regions,
+                                       std::size_t region_count,
+                                       csd_tile_ref* tiles,
+                                       std::uint32_t* error)
+{
+  std::size_t const index = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= region_count) { return; }
+  csd_tile_region const region   = regions[index];
+  std::uint64_t const tile_count = (region.elements + CSD_TILE_ROWS - 1) / CSD_TILE_ROWS;
+  std::uint64_t at               = 0;
+  bool ok                        = true;
+  for (std::uint64_t t = 0; t < tile_count; ++t) {
+    csd_tile_ref ref{nullptr, std::uint32_t(index), std::uint32_t(t)};
+    if (ok && at + BEAT_BYTES_V5 > region.tile_bytes) { ok = false; }
+    if (ok) {
+      auto const* words        = reinterpret_cast<std::uint32_t const*>(region.tiles + at);
+      tile_v5_header const h   = read_v5_header(words);
+      std::uint64_t const rows = t + 1 < tile_count ? CSD_TILE_ROWS : region.elements - t * CSD_TILE_ROWS;
+      bool const is_text_dict  = (region.kind == KIND_DICT && region.chars_dict != nullptr);
+      bool const mode_fits =
+        (region.kind == KIND_DICT)
+          ? (h.mode == MODE_V5_DICT_BP)
+          : (region.kind == KIND_STRING
+               ? (h.mode == MODE_V5_ROM_FSST)
+               : (h.mode == MODE_V5_VALUE_FOR || h.mode == MODE_V5_DELTA_FOR));
+      bool const is_str_tile   = (h.mode == MODE_V5_ROM_FSST);
+      std::uint64_t const beats = 1ULL + 2ULL * h.width_b + (is_str_tile ? (2ULL * h.width_clen + h.code_beats) : 0ULL);
+      std::uint64_t const size  = beats * BEAT_BYTES_V5;
+      ok = (h.magic == TILE_V5_MAGIC) && mode_fits && (h.rows == rows) && (h.width_b <= 64u) &&
+           (h.width_clen <= 64u) && (at + size <= region.tile_bytes) && (!is_text_dict || h.width_b <= 16u);
+      if (ok) {
+        ref.src = region.tiles + at;
+        at += size;
+      }
+    }
+    tiles[region.first_tile + t] = ref;
+  }
+  if (!ok) {
+    atomicCAS(error, 0u, ERROR_TILE_HEADER);
+  } else if (at != region.tile_bytes) {
+    atomicCAS(error, 0u, ERROR_REGION_BYTES);
+  }
+}
+
+__global__ void decode_value_tiles_v5_kernel(csd_tile_ref const* tiles,
+                                              csd_tile_region const* regions,
+                                              std::uint32_t* error)
+{
+  __shared__ std::uint64_t s_sum[CSD_TILE_ROWS];
+  csd_tile_ref const ref = tiles[blockIdx.x];
+  if (ref.src == nullptr) { return; }
+  csd_tile_region const region = regions[ref.region];
+  auto const* words            = reinterpret_cast<std::uint32_t const*>(ref.src);
+  tile_v5_header const h       = read_v5_header(words);
+  std::uint32_t const* pass    = words + 16;
+  std::uint64_t const row0     = region.dst_row + std::uint64_t(ref.tile_in_region) * CSD_TILE_ROWS;
+
+  if (h.mode == MODE_V5_DICT_BP) {
+    for (std::uint32_t i = threadIdx.x; i < h.rows; i += TILE_THREADS) {
+      std::uint64_t const code = unpack_v5_lane(pass, i, h.width_b);
+      if (code >= region.dict_entries) {
+        atomicCAS(error, 0u, ERROR_DICT_CODE);
+        continue;
+      }
+      std::uint64_t const value = region.width == 8
+                                    ? reinterpret_cast<std::uint64_t const*>(region.dict)[code]
+                                    : reinterpret_cast<std::uint32_t const*>(region.dict)[code];
+      store_value(region, row0 + i, value);
+    }
+  } else if (h.mode == MODE_V5_VALUE_FOR) {
+    for (std::uint32_t i = threadIdx.x; i < h.rows; i += TILE_THREADS) {
+      store_value(region, row0 + i, h.base_b + unpack_v5_lane(pass, i, h.width_b));
+    }
+  } else {
+    // Delta-FOR: `value[i] = first_val + i * min_delta + sum_{k=1..i} residual[k]` (`residual[0] == 0`).
+    for (std::uint32_t i = threadIdx.x; i < CSD_TILE_ROWS; i += TILE_THREADS) {
+      s_sum[i] = (i > 0 && i < h.rows) ? unpack_v5_lane(pass, i, h.width_b) : 0;
+    }
+    __syncthreads();
+    tile_prefix_sum(s_sum);
+    for (std::uint32_t i = threadIdx.x; i < h.rows; i += TILE_THREADS) {
+      store_value(region, row0 + i, h.second_word + std::uint64_t(i) * h.base_b + s_sum[i]);
+    }
+  }
+}
+
+__global__ void string_tile_bytes_v5_kernel(csd_tile_ref const* tiles,
+                                            csd_tile_region const* regions,
+                                            std::uint64_t* tile_bytes)
+{
+  __shared__ std::uint64_t s_part[TILE_THREADS];
+  csd_tile_ref const ref = tiles[blockIdx.x];
+  std::uint64_t part     = 0;
+  if (ref.src != nullptr) {
+    csd_tile_region const region = regions[ref.region];
+    auto const* words            = reinterpret_cast<std::uint32_t const*>(ref.src);
+    tile_v5_header const h       = read_v5_header(words);
+    std::uint32_t const* pass    = words + 16;
+    if (h.mode == MODE_V5_DICT_BP) {
+      auto const* ends = reinterpret_cast<std::uint32_t const*>(region.dict);
+      for (std::uint32_t i = threadIdx.x; i < h.rows; i += TILE_THREADS) {
+        std::uint64_t const code = unpack_v5_lane(pass, i, h.width_b);
+        if (code < region.dict_entries) {
+          std::uint32_t const begin = code ? ends[code - 1] : 0;
+          part += ends[code] - begin;
+        }
+      }
+    } else {
+      for (std::uint32_t i = threadIdx.x; i < h.rows; i += TILE_THREADS) {
+        part += h.base_b + unpack_v5_lane(pass, i, h.width_b);
+      }
+    }
+  }
+  s_part[threadIdx.x] = part;
+  __syncthreads();
+  for (unsigned half = TILE_THREADS / 2; half > 0; half >>= 1) {
+    if (threadIdx.x < half) { s_part[threadIdx.x] += s_part[threadIdx.x + half]; }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) { tile_bytes[blockIdx.x] = s_part[0]; }
+}
+
+__global__ void decode_string_tiles_v5_kernel(csd_tile_ref const* tiles,
+                                              csd_tile_region const* regions,
+                                              std::uint64_t const* tile_starts,
+                                              csd_string_column const* columns,
+                                              std::uint64_t const* symbol_bytes,
+                                              std::uint8_t const* symbol_lengths,
+                                              std::uint32_t* error)
+{
+  __shared__ std::uint32_t s_end[CSD_TILE_ROWS];
+  __shared__ std::uint32_t s_clen[CSD_TILE_ROWS];
+  __shared__ std::uint32_t s_row_cstart[CSD_TILE_ROWS];
+  __shared__ std::uint32_t s_lane_words[32];
+  __shared__ std::uint32_t s_quad_beat[4];
+
+  csd_tile_ref const ref = tiles[blockIdx.x];
+  if (ref.src == nullptr) { return; }
+  csd_tile_region const region   = regions[ref.region];
+  csd_string_column const column = columns[region.string_column];
+  auto const* words              = reinterpret_cast<std::uint32_t const*>(ref.src);
+  tile_v5_header const h         = read_v5_header(words);
+  std::uint32_t const* orig_pass = words + 16;
+  std::uint64_t const tile_start = tile_starts[blockIdx.x] - column.first_tile_start;
+  auto* offsets = static_cast<std::int32_t*>(region.dst) + region.dst_row +
+                  std::uint64_t(ref.tile_in_region) * CSD_TILE_ROWS + 1;
+  std::uint8_t* chars = column.chars + tile_start;
+
+  if (h.mode == MODE_V5_DICT_BP) {
+    auto const* ends = reinterpret_cast<std::uint32_t const*>(region.dict);
+    for (std::uint32_t i = threadIdx.x; i < CSD_TILE_ROWS; i += TILE_THREADS) {
+      std::uint32_t begin = 0, len = 0;
+      if (i < h.rows) {
+        std::uint64_t const code = unpack_v5_lane(orig_pass, i, h.width_b);
+        if (code >= region.dict_entries) {
+          atomicCAS(error, 0u, ERROR_DICT_CODE);
+        } else {
+          begin = code ? ends[code - 1] : 0;
+          len   = ends[code] - begin;
+        }
+      }
+      s_end[i]  = len;
+      s_clen[i] = begin;
+    }
+    __syncthreads();
+    tile_prefix_sum(s_end);
+    for (std::uint32_t i = threadIdx.x; i < h.rows; i += TILE_THREADS) {
+      std::uint32_t const start_off = i == 0 ? 0u : s_end[i - 1];
+      std::uint32_t const len       = s_end[i] - start_off;
+      offsets[i]                    = std::int32_t(tile_start + s_end[i]);
+      if (region.chars_dict != nullptr) {
+        std::uint8_t const* src = region.chars_dict + s_clen[i];
+        std::uint8_t* dst       = chars + start_off;
+        for (std::uint32_t b = 0; b < len; ++b) { dst[b] = src[b]; }
+      }
+    }
+    return;
+  }
+
+  std::uint32_t const* clen_pass = orig_pass + 32u * h.width_b;
+  std::uint8_t const* codes      = reinterpret_cast<std::uint8_t const*>(clen_pass + 32u * h.width_clen);
+  for (std::uint32_t i = threadIdx.x; i < CSD_TILE_ROWS; i += TILE_THREADS) {
+    s_end[i]  = i < h.rows ? std::uint32_t(h.base_b + unpack_v5_lane(orig_pass, i, h.width_b)) : 0u;
+    s_clen[i] = i < h.rows ? std::uint32_t(h.second_word + unpack_v5_lane(clen_pass, i, h.width_clen)) : 0u;
+  }
+  __syncthreads();
+  tile_prefix_sum(s_end);
+  for (std::uint32_t i = threadIdx.x; i < h.rows; i += TILE_THREADS) {
+    offsets[i] = std::int32_t(tile_start + s_end[i]);
+  }
+  // Compute each row's byte offset inside its lane (`row % 32`) using 32 lane threads, then quadrant beat bases.
+  if (threadIdx.x < 32u) {
+    std::uint32_t acc = 0;
+    for (std::uint32_t r = threadIdx.x; r < h.rows; r += 32u) {
+      s_row_cstart[r] = acc;
+      acc += s_clen[r];
+    }
+    s_lane_words[threadIdx.x] = (acc + 7u) >> 3;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0u) {
+    std::uint32_t cursor = 0;
+    for (unsigned q = 0; q < 4u; ++q) {
+      s_quad_beat[q]   = cursor;
+      std::uint32_t mx = 0;
+      for (unsigned s = 0; s < 8u; ++s) { mx = max(mx, s_lane_words[8u * q + s]); }
+      cursor += mx;
+    }
+    if (cursor != h.code_beats) { atomicCAS(error, 0u, ERROR_STRING_BYTES); }
+  }
+  __syncthreads();
+
+  for (std::uint32_t r = threadIdx.x; r < h.rows; r += TILE_THREADS) {
+    std::uint32_t const start_off = r == 0 ? 0u : s_end[r - 1];
+    std::uint32_t const orig_len  = s_end[r] - start_off;
+    std::uint32_t const clen      = s_clen[r];
+    std::uint32_t const cstart    = s_row_cstart[r];
+    std::uint32_t const quad      = (r & 31u) >> 3;
+    std::uint32_t const sub       = r & 7u;
+    std::uint32_t const qbeat     = s_quad_beat[quad];
+    std::uint8_t* dst             = chars + start_off;
+    std::uint32_t pos             = 0;
+    bool literal                  = false;
+    for (std::uint32_t k = 0; k < clen; ++k) {
+      std::uint32_t const lb   = cstart + k;
+      std::uint32_t const code = codes[(std::size_t(qbeat + (lb >> 3)) * 64u) + sub * 8u + (lb & 7u)];
+      if (literal) {
+        if (pos < orig_len) { dst[pos] = std::uint8_t(code); }
+        ++pos;
+        literal = false;
+      } else if (code == flowcsd::csd::ROM_FSST_V5_ESCAPE_CODE) {
+        literal = true;
+      } else {
+        std::uint32_t const symlen = symbol_lengths[code];
+        std::uint64_t const sym    = symbol_bytes[code];
+        for (std::uint32_t b = 0; b < symlen; ++b) {
+          if (pos + b < orig_len) { dst[pos + b] = std::uint8_t(sym >> (8u * b)); }
+        }
+        pos += symlen;
+      }
+    }
+    if (literal || pos != orig_len) { atomicCAS(error, 0u, ERROR_STRING_BYTES); }
+  }
+}
 
 }  // namespace
 
@@ -432,18 +733,33 @@ void launch_csd_region_copies(csd_region_copy const* regions, std::size_t count,
 
 void csd_tile_decoder::initialize()
 {
-  if (g_symbol_bytes != nullptr) { return; }
-  std::array<std::uint64_t, FSST_SYMBOL_CODES> bytes{};
-  std::array<std::uint8_t, FSST_SYMBOL_CODES> lengths{};  // length 0: no such code
-  for (std::size_t code = 0; code < flowcsd::csd::kFsstStaticSymbols.size(); ++code) {
-    bytes[code]   = flowcsd::csd::kFsstStaticSymbols[code].bytes;
-    lengths[code] = flowcsd::csd::kFsstStaticSymbols[code].length;
+  if (g_symbol_bytes == nullptr) {
+    std::array<std::uint64_t, FSST_SYMBOL_CODES> bytes{};
+    std::array<std::uint8_t, FSST_SYMBOL_CODES> lengths{};  // length 0: no such code
+    for (std::size_t code = 0; code < flowcsd::csd::kFsstStaticSymbols.size(); ++code) {
+      bytes[code]   = flowcsd::csd::kFsstStaticSymbols[code].bytes;
+      lengths[code] = flowcsd::csd::kFsstStaticSymbols[code].length;
+    }
+    check_cuda_call(cudaMalloc(&g_symbol_bytes, sizeof(bytes)), "cudaMalloc of the FSST symbols");
+    check_cuda_call(cudaMalloc(&g_symbol_lengths, sizeof(lengths)), "cudaMalloc of the FSST symbol lengths");
+    check_cuda_call(cudaMemcpy(g_symbol_bytes, bytes.data(), sizeof(bytes), cudaMemcpyHostToDevice), "FSST symbols copy");
+    check_cuda_call(cudaMemcpy(g_symbol_lengths, lengths.data(), sizeof(lengths), cudaMemcpyHostToDevice),
+                    "FSST symbol lengths copy");
   }
-  check_cuda_call(cudaMalloc(&g_symbol_bytes, sizeof(bytes)), "cudaMalloc of the FSST symbols");
-  check_cuda_call(cudaMalloc(&g_symbol_lengths, sizeof(lengths)), "cudaMalloc of the FSST symbol lengths");
-  check_cuda_call(cudaMemcpy(g_symbol_bytes, bytes.data(), sizeof(bytes), cudaMemcpyHostToDevice), "FSST symbols copy");
-  check_cuda_call(cudaMemcpy(g_symbol_lengths, lengths.data(), sizeof(lengths), cudaMemcpyHostToDevice),
-                  "FSST symbol lengths copy");
+  if (g_v5_symbol_bytes == nullptr) {
+    std::array<std::uint64_t, FSST_SYMBOL_CODES> bytes{};
+    std::array<std::uint8_t, FSST_SYMBOL_CODES> lengths{};
+    for (std::size_t code = 0; code < flowcsd::csd::kRomFsstV5Symbols.size(); ++code) {
+      bytes[code]   = flowcsd::csd::kRomFsstV5Symbols[code].bytes;
+      lengths[code] = flowcsd::csd::kRomFsstV5Symbols[code].length;
+    }
+    check_cuda_call(cudaMalloc(&g_v5_symbol_bytes, sizeof(bytes)), "cudaMalloc of the v5 ROM-FSST symbols");
+    check_cuda_call(cudaMalloc(&g_v5_symbol_lengths, sizeof(lengths)), "cudaMalloc of the v5 ROM-FSST symbol lengths");
+    check_cuda_call(cudaMemcpy(g_v5_symbol_bytes, bytes.data(), sizeof(bytes), cudaMemcpyHostToDevice),
+                    "v5 ROM-FSST symbols copy");
+    check_cuda_call(cudaMemcpy(g_v5_symbol_lengths, lengths.data(), sizeof(lengths), cudaMemcpyHostToDevice),
+                    "v5 ROM-FSST symbol lengths copy");
+  }
 }
 
 csd_tile_decoder::csd_tile_decoder(csd_tile_region const* regions,
@@ -451,12 +767,14 @@ csd_tile_decoder::csd_tile_decoder(csd_tile_region const* regions,
                                    std::size_t value_tiles,
                                    std::size_t string_tiles,
                                    ::cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr)
+                                   rmm::device_async_resource_ref mr,
+                                   bool v5_tiles)
   : stream_(stream),
     mr_(mr),
     region_count_(region_count),
     value_tiles_(value_tiles),
     string_tiles_(string_tiles),
+    v5_tiles_(v5_tiles),
     regions_(region_count, stream, mr),
     tiles_(value_tiles + string_tiles, stream, mr),
     string_tile_starts_(string_tiles + 1, stream, mr),
@@ -472,6 +790,12 @@ void csd_tile_decoder::locate_tiles()
 {
   if (region_count_ == 0) { return; }
   auto const blocks = static_cast<unsigned>((region_count_ + TILE_THREADS - 1) / TILE_THREADS);
+  if (v5_tiles_) {
+    locate_tiles_v5_kernel<<<blocks, TILE_THREADS, 0, stream_.get()>>>(regions_.data(), region_count_, tiles_.data(),
+                                                                       error_.data());
+    check_launch("locate_tiles_v5_kernel");
+    return;
+  }
   locate_tiles_kernel<<<blocks, TILE_THREADS, 0, stream_.get()>>>(regions_.data(), region_count_, tiles_.data(),
                                                                   error_.data());
   check_launch("locate_tiles_kernel");
@@ -480,6 +804,12 @@ void csd_tile_decoder::locate_tiles()
 void csd_tile_decoder::decode_value_tiles()
 {
   if (value_tiles_ == 0) { return; }
+  if (v5_tiles_) {
+    decode_value_tiles_v5_kernel<<<static_cast<unsigned>(value_tiles_), TILE_THREADS, 0, stream_.get()>>>(
+      tiles_.data(), regions_.data(), error_.data());
+    check_launch("decode_value_tiles_v5_kernel");
+    return;
+  }
   decode_value_tiles_kernel<<<static_cast<unsigned>(value_tiles_), TILE_THREADS, 0, stream_.get()>>>(
     tiles_.data(), regions_.data(), error_.data());
   check_launch("decode_value_tiles_kernel");
@@ -492,9 +822,15 @@ std::vector<std::uint64_t> csd_tile_decoder::string_bytes_before(std::vector<std
   check_cuda_call(cudaMemsetAsync(string_tile_starts_.data() + string_tiles_, 0, sizeof(std::uint64_t), stream_.get()),
                   "string tile sizes");
   if (string_tiles_ > 0) {
-    string_tile_bytes_kernel<<<static_cast<unsigned>(string_tiles_), TILE_THREADS, 0, stream_.get()>>>(
-      tiles_.data() + value_tiles_, string_tile_starts_.data());
-    check_launch("string_tile_bytes_kernel");
+    if (v5_tiles_) {
+      string_tile_bytes_v5_kernel<<<static_cast<unsigned>(string_tiles_), TILE_THREADS, 0, stream_.get()>>>(
+        tiles_.data() + value_tiles_, regions_.data(), string_tile_starts_.data());
+      check_launch("string_tile_bytes_v5_kernel");
+    } else {
+      string_tile_bytes_kernel<<<static_cast<unsigned>(string_tiles_), TILE_THREADS, 0, stream_.get()>>>(
+        tiles_.data() + value_tiles_, string_tile_starts_.data());
+      check_launch("string_tile_bytes_kernel");
+    }
   }
   thrust::exclusive_scan(rmm::exec_policy_nosync(stream_, mr_), string_tile_starts_.begin(), string_tile_starts_.end(),
                          string_tile_starts_.begin());
@@ -512,11 +848,21 @@ std::vector<std::uint64_t> csd_tile_decoder::string_bytes_before(std::vector<std
 void csd_tile_decoder::decode_string_tiles(csd_string_column const* columns, std::size_t column_count)
 {
   if (string_tiles_ == 0) { return; }
-  if (g_symbol_bytes == nullptr) { throw std::runtime_error("[csd_fpga] csd_tile_decoder::initialize has not run"); }
+  if (g_symbol_bytes == nullptr || g_v5_symbol_bytes == nullptr) {
+    throw std::runtime_error("[csd_fpga] csd_tile_decoder::initialize has not run");
+  }
   rmm::device_uvector<csd_string_column> device_columns(column_count, stream_, mr_);
   check_cuda_call(cudaMemcpyAsync(device_columns.data(), columns, column_count * sizeof(csd_string_column),
                                   cudaMemcpyHostToDevice, stream_.get()),
                   "string column descriptors copy");
+  if (v5_tiles_) {
+    decode_string_tiles_v5_kernel<<<static_cast<unsigned>(string_tiles_), TILE_THREADS, 0, stream_.get()>>>(
+      tiles_.data() + value_tiles_, regions_.data(), string_tile_starts_.data(), device_columns.data(),
+      g_v5_symbol_bytes, g_v5_symbol_lengths, error_.data());
+    check_launch("decode_string_tiles_v5_kernel");
+    stream_.sync();
+    return;
+  }
   decode_string_tiles_kernel<<<static_cast<unsigned>(string_tiles_), TILE_THREADS, 0, stream_.get()>>>(
     tiles_.data() + value_tiles_, regions_.data(), string_tile_starts_.data(), device_columns.data(), g_symbol_bytes,
     g_symbol_lengths, error_.data());
