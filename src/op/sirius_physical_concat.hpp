@@ -78,6 +78,11 @@ class sirius_physical_concat : public sirius_physical_partition_consumer_operato
   //! before the join so the hash join sees a single build batch.
   void set_concat_all(bool concat_all);
 
+  //! Raise the per-partition coalescing threshold (monotonic `max`) so a downstream SmartSSD
+  //! post-join late-materialization port receives one combined batch instead of firing one full
+  //! Pass-2 NVMe scan per upstream hash partition.
+  void set_concat_batch_bytes(uint64_t concat_batch_bytes);
+
   [[nodiscard]] std::size_t no_history_peak_memory_estimate(
     const op::input_stats& stats) const override;
 

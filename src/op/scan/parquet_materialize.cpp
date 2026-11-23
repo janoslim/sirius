@@ -16,20 +16,25 @@
 
 #include "op/scan/parquet_materialize.hpp"
 
+#include "codegen/selection/row_id_space.hpp"
 #include "flowcsd/csd_fpga_runtime.hpp"
 #include "flowcsd/csd_gpu_runtime.hpp"
 #include "flowcsd/flowcsd_config.hpp"
 #include "flowcsd/flowcsd_stats.hpp"
 #include "io/io_context.hpp"
 #include "io/types.hpp"
+#include "late_mat/column_origin.hpp"
+#include "late_mat/defer_directive.hpp"
 #include "memory/managed_gpu_memory.hpp"
 #include "op/scan/csd_fpga_assemble.hpp"
 #include "op/scan/page_survival.hpp"
 #include "telemetry/nvtx.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/experimental/hybrid_scan_multifile.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/span.hpp>
@@ -1402,6 +1407,45 @@ cudf::data_type csd_cudf_type(FileMetaData const& footer, std::string const& nam
       (elem.converted_type.has_value() && *elem.converted_type == cudf::io::parquet::ConvertedType::DATE) ||
       (elem.logical_type.has_value() && elem.logical_type->type == cudf::io::parquet::LogicalType::DATE);
     if (is_date) { return cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}; }
+    if (elem.logical_type.has_value() && elem.logical_type->type == cudf::io::parquet::LogicalType::TIMESTAMP &&
+        elem.logical_type->timestamp_type.has_value()) {
+      switch (elem.logical_type->timestamp_type->unit.type) {
+        case cudf::io::parquet::TimeUnit::MILLIS: return cudf::data_type{cudf::type_id::TIMESTAMP_MILLISECONDS};
+        case cudf::io::parquet::TimeUnit::NANOS: return cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS};
+        default: return cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS};
+      }
+    }
+    if (elem.converted_type.has_value()) {
+      switch (*elem.converted_type) {
+        case cudf::io::parquet::ConvertedType::TIMESTAMP_MILLIS:
+          return cudf::data_type{cudf::type_id::TIMESTAMP_MILLISECONDS};
+        case cudf::io::parquet::ConvertedType::TIMESTAMP_MICROS:
+          return cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS};
+        default: break;
+      }
+    }
+    if (elem.logical_type.has_value() && elem.logical_type->type == cudf::io::parquet::LogicalType::INTEGER &&
+        elem.logical_type->int_type.has_value()) {
+      auto const bw   = elem.logical_type->int_type->bitWidth;
+      bool const sign = elem.logical_type->int_type->isSigned;
+      if (bw == 8) { return cudf::data_type{sign ? cudf::type_id::INT8 : cudf::type_id::UINT8}; }
+      if (bw == 16) { return cudf::data_type{sign ? cudf::type_id::INT16 : cudf::type_id::UINT16}; }
+      if (bw == 32) { return cudf::data_type{sign ? cudf::type_id::INT32 : cudf::type_id::UINT32}; }
+      if (bw == 64) { return cudf::data_type{sign ? cudf::type_id::INT64 : cudf::type_id::UINT64}; }
+    }
+    if (elem.converted_type.has_value()) {
+      switch (*elem.converted_type) {
+        case cudf::io::parquet::ConvertedType::INT_8: return cudf::data_type{cudf::type_id::INT8};
+        case cudf::io::parquet::ConvertedType::UINT_8: return cudf::data_type{cudf::type_id::UINT8};
+        case cudf::io::parquet::ConvertedType::INT_16: return cudf::data_type{cudf::type_id::INT16};
+        case cudf::io::parquet::ConvertedType::UINT_16: return cudf::data_type{cudf::type_id::UINT16};
+        case cudf::io::parquet::ConvertedType::INT_32: return cudf::data_type{cudf::type_id::INT32};
+        case cudf::io::parquet::ConvertedType::UINT_32: return cudf::data_type{cudf::type_id::UINT32};
+        case cudf::io::parquet::ConvertedType::INT_64: return cudf::data_type{cudf::type_id::INT64};
+        case cudf::io::parquet::ConvertedType::UINT_64: return cudf::data_type{cudf::type_id::UINT64};
+        default: break;
+      }
+    }
     if (elem.type == cudf::io::parquet::Type::INT32) { return cudf::data_type{cudf::type_id::INT32}; }
     if (elem.type == cudf::io::parquet::Type::INT64) { return cudf::data_type{cudf::type_id::INT64}; }
     if (elem.type == cudf::io::parquet::Type::BYTE_ARRAY) { return cudf::data_type{cudf::type_id::STRING}; }
@@ -1409,11 +1453,19 @@ cudf::data_type csd_cudf_type(FileMetaData const& footer, std::string const& nam
   csd_fail("column " + name + " has no schema type the scan engine supports");
 }
 
+bool chunk_has_dictionary_encoding(ColumnChunkMetaData const& meta)
+{
+  if (meta.dictionary_page_offset > 0) { return true; }
+  return std::any_of(meta.encodings.begin(), meta.encodings.end(), [](Encoding enc) {
+    return enc == Encoding::RLE_DICTIONARY || enc == Encoding::PLAIN_DICTIONARY;
+  });
+}
+
 /// The chunk of @p name in @p row_group, and its engine job fields. @p optional_columns comes from the file's own
 /// serialized schema (`csd_optional_columns`): an OPTIONAL column's pages carry definition levels.
 csd::ChunkJob csd_chunk_job(FileMetaData const& footer, cudf::size_type row_group, std::string const& name,
                             std::uint32_t chunk_id, bool predicate, std::unordered_set<std::string> const& optional_columns,
-                            ColumnChunk const** chunk_out)
+                            bool allow_web_raw_override, ColumnChunk const** chunk_out)
 {
   auto const& rg = footer.row_groups[static_cast<std::size_t>(row_group)];
   auto const it  = std::find_if(rg.columns.begin(), rg.columns.end(), [&](ColumnChunk const& chunk) {
@@ -1437,9 +1489,23 @@ csd::ChunkJob csd_chunk_job(FileMetaData const& footer, cudf::size_type row_grou
   }
   job.snappy = meta.codec == cudf::io::parquet::Compression::SNAPPY;
   job.max_definition_level = optional_columns.count(name) ? 1 : 0;
-  job.file_offset = static_cast<std::uint64_t>(chunk_start_offset(meta));
-  job.bytes       = static_cast<std::uint64_t>(meta.total_compressed_size);
-  job.predicate   = predicate;
+  job.file_offset          = static_cast<std::uint64_t>(chunk_start_offset(meta));
+  job.bytes                = static_cast<std::uint64_t>(meta.total_compressed_size);
+  job.uncompressed_bytes   = static_cast<std::uint64_t>(meta.total_uncompressed_size);
+  job.predicate            = predicate;
+  // Web-scale BYTE_ARRAY columns (`hits` table): non-dictionary chunks can exceed 128 B (`TC_ROM_FSST` limit), and
+  // dictionary chunks whose compressed dictionary page exceeds 32 KiB can exceed 65,536 entries (`TC_DICT_BP` 16-bit
+  // code limit). Streaming those projected chunks in per-chunk Raw Mode (`compact_tiles_mode_r = 0`) handles arbitrary
+  // string lengths and 32-bit dictionary sizes losslessly on the SmartSSD FPGAs while keeping compact tiles on all
+  // bounded dictionaries (`MobilePhoneModel`, etc.) and numeric columns.
+  if (!predicate && allow_web_raw_override && meta.type == cudf::io::parquet::Type::BYTE_ARRAY) {
+    bool const has_dict = chunk_has_dictionary_encoding(meta);
+    std::int64_t const dict_comp_bytes =
+      (has_dict && meta.dictionary_page_offset > 0 && meta.data_page_offset > meta.dictionary_page_offset)
+        ? (meta.data_page_offset - meta.dictionary_page_offset)
+        : 0;
+    if (!has_dict || dict_comp_bytes > 32768) { job.force_raw_chunk = true; }
+  }
   *chunk_out      = &*it;
   return job;
 }
@@ -1562,6 +1628,7 @@ void csd_decode_compact_regions(std::vector<csd_placed_region> const& placed,
     region.dst           = text ? offsets[p.column].data() : data[p.column].data();
     region.dst_row       = p.dst_row;
     region.string_column = string_column;
+    region.dst_width     = text ? 0u : static_cast<std::uint32_t>(cudf::size_of(types[p.column]));
     regions.push_back(region);
     tiles += (r.elements + CSD_TILE_ROWS - 1) / CSD_TILE_ROWS;
   };
@@ -1575,13 +1642,20 @@ void csd_decode_compact_regions(std::vector<csd_placed_region> const& placed,
   std::vector<std::size_t> column_first_tiles;   // its first tile within the string tiles; then the string tile count
   for (std::size_t u = 0; u < types.size(); ++u) {
     if (types[u].id() != cudf::type_id::STRING) { continue; }
-    column_first_tiles.push_back(tiles - value_tiles);
+    bool any_compact_for_col = false;
     for (auto const& p : placed) {
-      if (p.column == u) { add_region(p, static_cast<std::uint32_t>(string_columns.size())); }
+      if (p.column == u) {
+        if (!any_compact_for_col) {
+          column_first_tiles.push_back(tiles - value_tiles);
+          any_compact_for_col = true;
+        }
+        add_region(p, static_cast<std::uint32_t>(string_columns.size()));
+      }
     }
-    string_columns.push_back(u);
+    if (any_compact_for_col) { string_columns.push_back(u); }
   }
   column_first_tiles.push_back(tiles - value_tiles);
+  if (regions.empty()) { return; }
   if (tiles >= std::uint64_t(std::numeric_limits<std::int32_t>::max())) { csd_fail("too many compact tiles in one split"); }
 
   csd_tile_decoder decoder(
@@ -1629,7 +1703,8 @@ void csd_copy_plain_regions(std::vector<csd_placed_region> const& placed,
     }
     copies.push_back({main_ptr, r.kind, r.width, r.elements, r.dict_entries,
                       text ? offsets[p.column].data() : data[p.column].data(), p.dst_row,
-                      static_cast<std::int64_t>(p.dst_chars)});
+                      static_cast<std::int64_t>(p.dst_chars),
+                      text ? 0u : static_cast<std::uint32_t>(cudf::size_of(types[p.column]))});
   }
   if (copies.empty()) { return; }
   rmm::device_buffer copies_device(copies.size() * sizeof(csd_region_copy), stream, mr);
@@ -1662,6 +1737,13 @@ bool csd_ki3_gpu_footer_enabled() noexcept
   if (!csd_ki3_enabled()) { return false; }
   char const* env = std::getenv("FLOWCSD_CSD_KI3_HOST_FOOTER");
   return env == nullptr || std::string_view(env) != "1";
+}
+
+bool csd_late_mat_enabled() noexcept
+{
+  if (!csd_fpga_enabled()) { return false; }
+  char const* env = std::getenv("FLOWCSD_CSD_LATE_MAT");
+  return env != nullptr && std::string_view(env) == "1";
 }
 
 std::vector<csd_ki3_planned_file> csd_ki3_plan_table_files(
@@ -1771,6 +1853,14 @@ std::vector<csd_ki3_planned_file> csd_ki3_plan_table_files(
             elem.logical_type =
               cudf::io::parquet::LogicalType(cudf::io::parquet::IntType{ls.int_bit_width, ls.int_is_signed != 0});
             break;
+          case csd::GPU_LOGICAL_TIMESTAMP: {
+            auto const unit = ls.ts_unit == 1u   ? cudf::io::parquet::TimeUnit::MILLIS
+                              : ls.ts_unit == 3u ? cudf::io::parquet::TimeUnit::NANOS
+                                                 : cudf::io::parquet::TimeUnit::MICROS;
+            elem.logical_type = cudf::io::parquet::LogicalType(
+              cudf::io::parquet::TimestampType{ls.ts_is_utc != 0, cudf::io::parquet::TimeUnit{unit}});
+            break;
+          }
           default: csd_fail("unsupported Parquet LogicalType in " + file_paths[f]);
         }
       }
@@ -1784,7 +1874,7 @@ std::vector<csd_ki3_planned_file> csd_ki3_plan_table_files(
       rg_out.total_byte_size = static_cast<int64_t>(gf.rg_total_byte_size[rg]);
       rg_out.columns.resize(gf.num_leaf_cols);
       for (std::uint32_t c = 0; c < gf.num_leaf_cols; ++c) {
-        auto const& cm                        = gf.chunks[rg][c];
+        auto const& cm                        = gf.chunks[std::size_t(rg) * gf.num_leaf_cols + c];
         auto& col                             = rg_out.columns[c];
         col.schema_idx                        = static_cast<int>(1 + c);
         col.meta_data.type                    = static_cast<cudf::io::parquet::Type>(cm.physical_type);
@@ -1793,8 +1883,8 @@ std::vector<csd_ki3_planned_file> csd_ki3_plan_table_files(
         col.meta_data.num_values              = static_cast<int64_t>(cm.num_values);
         col.meta_data.total_uncompressed_size = static_cast<int64_t>(cm.uncompressed_bytes);
         col.meta_data.total_compressed_size   = static_cast<int64_t>(cm.compressed_bytes);
-        col.meta_data.data_page_offset        = static_cast<int64_t>(cm.file_offset);
-        col.meta_data.dictionary_page_offset  = 0;
+        col.meta_data.data_page_offset        = cm.data_page_offset != 0 ? cm.data_page_offset : static_cast<int64_t>(cm.file_offset);
+        col.meta_data.dictionary_page_offset  = cm.dictionary_page_offset;
         for (unsigned bit = 0; bit < static_cast<unsigned>(cudf::io::parquet::Encoding::NUM_ENCODINGS); ++bit) {
           if (cm.encodings_mask & (1u << bit)) {
             col.meta_data.encodings.push_back(static_cast<cudf::io::parquet::Encoding>(bit));
@@ -1819,7 +1909,7 @@ std::vector<csd_ki3_planned_file> csd_ki3_plan_table_files(
     }
 
     out_file.file_metadata   = std::move(meta);
-    out_file.original_schema.assign(gf.raw_schema, gf.raw_schema + gf.raw_schema_len);
+    out_file.original_schema = gf.raw_schema;
     out_file.footer_byte_len = gf.footer_byte_len;
     flowcsd::add_count(flowcsd::event_counter::row_groups_total, gf.num_row_groups);
     planned.push_back(std::move(out_file));
@@ -1829,11 +1919,20 @@ std::vector<csd_ki3_planned_file> csd_ki3_plan_table_files(
 
 bool csd_is_gpu_string_filter_scan(std::string const& table_name) noexcept
 {
-  if (csd_string_matcher_enabled()) { return false; }
   char const* raw = std::getenv("FLOWCSD_QUERY");
   if (raw == nullptr) { return false; }
   std::string query(raw);
   if (query.size() == 2 && query[0] == 'q') { query = "q0" + query.substr(1); }
+  if (table_name == "hits") {
+    // Web-scale ClickBench string predicates (`SearchPhrase`, `URL`, `Title`, `Referer`) can exceed the KU15P
+    // prototype's 16,384-entry dictionary qualification RAM or use DELTA_LENGTH_BYTE_ARRAY; integer predicates on the
+    // same scan (e.g., Q36/Q37) still filter in-CSD while `post_filter_and_project` evaluates the string conjuncts.
+    return query == "q12" || query == "q13" || query == "q14" || query == "q20" || query == "q21" ||
+           query == "q22" || query == "q23" || query == "q24" || query == "q25" || query == "q26" ||
+           query == "q27" || query == "q28" || query == "q30" || query == "q31" || query == "q36" ||
+           query == "q37";
+  }
+  if (csd_string_matcher_enabled()) { return false; }
   return (query == "q09" && table_name == "part") || (query == "q13" && table_name == "orders") ||
          (query == "q16" && table_name == "supplier") || (query == "q20" && table_name == "part");
 }
@@ -1841,34 +1940,143 @@ bool csd_is_gpu_string_filter_scan(std::string const& table_name) noexcept
 std::unique_ptr<cudf::table> materialize_csd_fpga(std::span<parquet_source const> sources,
                                                   std::vector<std::string> const& target_column_names,
                                                   ::cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref mr)
+                                                  rmm::device_async_resource_ref mr,
+                                                  late_mat::deferred_scan_output const* deferred,
+                                                  std::unique_ptr<cudf::column>* out_unfiltered_rowid)
 {
   if (sources.empty()) { return nullptr; }
   require_same_parquet_schema(sources);
   csd_fpga_open_once();
 
+  bool const has_deferral    = deferred != nullptr && !deferred->empty();
+  bool const want_raw_rowids = out_unfiltered_rowid != nullptr;
+  bool const emit_csd_rowids = has_deferral || want_raw_rowids;
+  auto make_scalar_i8_col = [&](std::uint64_t num_rows) {
+    cudf::numeric_scalar<std::int8_t> zero(0, true, stream, mr);
+    return cudf::make_column_from_scalar(zero, static_cast<cudf::size_type>(num_rows), stream, mr);
+  };
+
   bool const all_empty = std::all_of(
     sources.begin(), sources.end(), [](parquet_source const& s) { return s.row_group_indices.empty(); });
   if (all_empty) {
+    if (want_raw_rowids) { *out_unfiltered_rowid = cudf::make_empty_column(cudf::data_type{cudf::type_id::UINT64}); }
     auto const& footer = *sources.front().metadata;
+    if (target_column_names.empty()) {
+      std::vector<std::unique_ptr<cudf::column>> carrier;
+      carrier.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::INT8}));
+      return std::make_unique<cudf::table>(std::move(carrier));
+    }
     std::vector<std::unique_ptr<cudf::column>> empty_cols;
     empty_cols.reserve(target_column_names.size());
-    for (auto const& name : target_column_names) {
-      empty_cols.push_back(cudf::make_empty_column(csd_cudf_type(footer, name)));
+    for (std::size_t i = 0; i < target_column_names.size(); ++i) {
+      if (has_deferral && deferred->defers(i)) {
+        auto const dtype = (i == deferred->rowid_position()) ? cudf::data_type{deferred->rowid_type}
+                                                             : cudf::data_type{late_mat::kPlaceholderType};
+        empty_cols.push_back(cudf::make_empty_column(dtype));
+      } else {
+        empty_cols.push_back(cudf::make_empty_column(csd_cudf_type(footer, target_column_names[i])));
+      }
     }
     return std::make_unique<cudf::table>(std::move(empty_cols));
   }
 
-  std::vector<std::string> unique_cols;
+  // Match the catalog entry against the scan's FULL projection BEFORE eliding deferred payload columns, so multi-scan
+  // disambiguation (e.g., Q22 `customer`) sees the exact catalog column list regardless of `FLOWCSD_CSD_LATE_MAT`.
+  std::vector<std::string> full_unique_cols;
   for (auto const& name : target_column_names) {
+    if (std::find(full_unique_cols.begin(), full_unique_cols.end(), name) == full_unique_cols.end()) {
+      full_unique_cols.push_back(name);
+    }
+  }
+  auto const table            = std::filesystem::path(path_of(sources.front())).parent_path().filename().string();
+  bool const allow_web_raw    = (table == "hits");
+  auto const& catalog_scan    = csd_matching_scan(table, full_unique_cols);
+
+  std::vector<std::string> kept_target_names;
+  kept_target_names.reserve(target_column_names.size());
+  for (std::size_t i = 0; i < target_column_names.size(); ++i) {
+    if (has_deferral && deferred->defers(i)) { continue; }
+    kept_target_names.push_back(target_column_names[i]);
+  }
+  std::vector<std::string> unique_cols;
+  for (auto const& name : kept_target_names) {
     if (std::find(unique_cols.begin(), unique_cols.end(), name) == unique_cols.end()) { unique_cols.push_back(name); }
   }
-  auto const table = std::filesystem::path(path_of(sources.front())).parent_path().filename().string();
-  auto const& catalog_scan = csd_matching_scan(table, unique_cols);
+
+  auto finish_output_table = [&](std::vector<std::unique_ptr<cudf::column>>&& built_unique,
+                                 std::unique_ptr<cudf::column>&& rowid_col,
+                                 std::uint64_t total_rows,
+                                 read_accounting const& accounting) -> std::unique_ptr<cudf::table> {
+    if (want_raw_rowids) {
+      if (!rowid_col || static_cast<std::uint64_t>(rowid_col->size()) != total_rows) {
+        csd_fail("missing or mis-sized raw rowid column for CSD scan");
+      }
+      flowcsd::add_bytes(flowcsd::byte_counter::decoded_materialized, total_rows * sizeof(std::uint64_t));
+      *out_unfiltered_rowid = std::move(rowid_col);
+    }
+    if (target_column_names.empty()) {
+      std::vector<std::unique_ptr<cudf::column>> carrier;
+      carrier.push_back(make_scalar_i8_col(total_rows));
+      auto out_table = std::make_unique<cudf::table>(std::move(carrier));
+      record_scan_counters(accounting, sources, kept_target_names, out_table->view(), stream);
+      return out_table;
+    }
+
+    std::vector<std::unique_ptr<cudf::column>> kept_columns;
+    kept_columns.reserve(kept_target_names.size());
+    std::vector<std::optional<std::size_t>> first_position(unique_cols.size());
+    for (auto const& name : kept_target_names) {
+      auto const u = static_cast<std::size_t>(
+        std::distance(unique_cols.begin(), std::find(unique_cols.begin(), unique_cols.end(), name)));
+      if (!first_position[u].has_value()) {
+        first_position[u] = kept_columns.size();
+        kept_columns.push_back(std::move(built_unique.at(u)));
+      } else {
+        kept_columns.push_back(std::make_unique<cudf::column>(kept_columns[*first_position[u]]->view(), stream, mr));
+      }
+    }
+
+    if (!has_deferral) {
+      auto out_table = std::make_unique<cudf::table>(std::move(kept_columns));
+      record_scan_counters(accounting, sources, kept_target_names, out_table->view(), stream);
+      return out_table;
+    }
+
+    // Record counters over the physically materialized columns before splicing in the rowid & placeholders.
+    {
+      std::vector<cudf::column_view> kept_views;
+      kept_views.reserve(kept_columns.size());
+      for (auto const& c : kept_columns) { kept_views.push_back(c->view()); }
+      cudf::table_view const kept_tv(kept_views);
+      record_scan_counters(accounting, sources, kept_target_names, kept_tv, stream);
+      flowcsd::add_bytes(flowcsd::byte_counter::decoded_materialized, total_rows * sizeof(std::uint64_t));
+      flowcsd::add_espresso_flow_bytes(flowcsd::espresso_flow::gpu_materialized, total_rows * sizeof(std::uint64_t));
+    }
+
+    if (!rowid_col || static_cast<std::uint64_t>(rowid_col->size()) != total_rows) {
+      csd_fail("missing or mis-sized rowid column for deferred CSD scan");
+    }
+    std::vector<std::unique_ptr<cudf::column>> full_columns;
+    full_columns.reserve(target_column_names.size());
+    std::size_t kept_cursor = 0;
+    for (std::size_t i = 0; i < target_column_names.size(); ++i) {
+      if (deferred->defers(i)) {
+        if (i == deferred->rowid_position()) {
+          full_columns.push_back(std::move(rowid_col));
+        } else {
+          full_columns.push_back(make_scalar_i8_col(total_rows));
+        }
+      } else {
+        full_columns.push_back(std::move(kept_columns.at(kept_cursor++)));
+      }
+    }
+    return std::make_unique<cudf::table>(std::move(full_columns));
+  };
 
   // 1. Engine requests: per selected row group, predicate chunks in catalog order, then the projected columns.
   std::vector<csd::FileScanRequest> requests(sources.size());
   std::vector<csd_file_output> outputs(sources.size());
+  std::vector<std::uint8_t> col_forced_raw(std::max<std::size_t>(1, unique_cols.size()), 0);
   read_accounting accounting;
   for (std::size_t s = 0; s < sources.size(); ++s) {
     auto const& src    = sources[s];
@@ -1876,7 +2084,7 @@ std::unique_ptr<cudf::table> materialize_csd_fpga(std::span<parquet_source const
     requests[s].path   = path_of(src);
     if (src.row_group_indices.empty()) { continue; }
     auto const optional_columns = csd_optional_columns(src.original_schema);
-    std::uint32_t chunk_id = 0;
+    std::uint32_t chunk_id      = 0;
     for (auto const rg : src.row_group_indices) {
       auto const rg_rows = static_cast<std::uint64_t>(footer.row_groups[static_cast<std::size_t>(rg)].num_rows);
       csd::RowGroupJob job{static_cast<std::uint32_t>(rg), rg_rows, {}};
@@ -1890,10 +2098,9 @@ std::unique_ptr<cudf::table> materialize_csd_fpga(std::span<parquet_source const
       };
       for (auto const& pred : catalog_scan.predicates) {
         if (pred.bitmap_mode != 0) {
-          // External row-group survival bitmap (LOAD=1 or AND=2), read from $FLOWCSD_CSD_BITMAP_DIR/<scan>/<stem>.rg<rg>.bm.
-          auto const bm_root = std::filesystem::path(required_env("FLOWCSD_CSD_BITMAP_DIR"));
-          auto const stem    = std::filesystem::path(requests[s].path).stem().string();
-          auto const bm_path = bm_root / catalog_scan.name / (stem + "." + pred.column + ".rg" + std::to_string(rg) + ".bm");
+          auto const bm_root               = std::filesystem::path(required_env("FLOWCSD_CSD_BITMAP_DIR"));
+          auto const stem                  = std::filesystem::path(requests[s].path).stem().string();
+          auto const bm_path               = bm_root / catalog_scan.name / (stem + "." + pred.column + ".rg" + std::to_string(rg) + ".bm");
           std::uint64_t const needed_bytes = (rg_rows + 7) / 8;
           std::ifstream bm_in(bm_path, std::ios::binary);
           if (!bm_in) { csd_fail("cannot open external bitmap " + bm_path.string()); }
@@ -1914,23 +2121,23 @@ std::unique_ptr<cudf::table> materialize_csd_fpga(std::span<parquet_source const
           continue;
         }
         ColumnChunk const* chunk = nullptr;
-        job.chunks.push_back(csd_chunk_job(footer, rg, pred.column, chunk_id++, true, optional_columns, &chunk));
+        job.chunks.push_back(csd_chunk_job(footer, rg, pred.column, chunk_id++, true, optional_columns, false, &chunk));
         job.chunks.back().intervals = pred.intervals;
         count_chunk(chunk, pred.column);
       }
       for (std::size_t u = 0; u < unique_cols.size(); ++u) {
-        ColumnChunk const* chunk = nullptr;
+        ColumnChunk const* chunk             = nullptr;
         outputs[s].column_of_chunk[chunk_id] = u;
-        job.chunks.push_back(csd_chunk_job(footer, rg, unique_cols[u], chunk_id++, false, optional_columns, &chunk));
+        job.chunks.push_back(
+          csd_chunk_job(footer, rg, unique_cols[u], chunk_id++, false, optional_columns, allow_web_raw, &chunk));
+        if (job.chunks.back().force_raw_chunk) { col_forced_raw[u] = 1u; }
         count_chunk(chunk, unique_cols[u]);
       }
       requests[s].row_groups.push_back(std::move(job));
     }
   }
 
-  // Key Idea 3 (`FLOWCSD_CSD_KI3=1`): execute the whole split across all 8 SmartSSDs in one pipelined GPU launch
-  // (`QP_0`/`QP_1` double-buffered NVMe -> BAR0 MMIO -> BAR2 XDMA -> GPU BAR1 -> GPU IndexRecord prefix-sum ->
-  // single-pass compact-tile unpacking directly into one `cudf::table`, zero `cudf::concatenate`).
+  // Key Idea 3 (`FLOWCSD_CSD_KI3=1`): execute the whole split across all 8 SmartSSDs in one pipelined GPU launch.
   if (csd_ki3_enabled()) {
     auto const& footer = *sources.front().metadata;
     std::vector<cudf::data_type> types;
@@ -1939,40 +2146,28 @@ std::unique_ptr<cudf::table> materialize_csd_fpga(std::span<parquet_source const
 
     std::vector<csd::GpuSplitFileSlice> split_files;
     split_files.reserve(requests.size());
-    for (auto& req : requests) {
-      if (req.row_groups.empty()) { continue; }
-      split_files.push_back({std::move(req.path), std::move(req.row_groups)});
+    for (std::size_t s = 0; s < requests.size(); ++s) {
+      if (requests[s].row_groups.empty()) { continue; }
+      split_files.push_back({std::move(requests[s].path), std::move(requests[s].row_groups), sources[s].file_table_index});
     }
 
-    auto scanned = csd::GpuRuntime::get().scan_split(split_files, types, unique_cols, stream, mr);
+    csd::GpuSplitScanOptions scan_opts{};
+    scan_opts.emit_rowids = emit_csd_rowids;
+    auto scanned          = csd::GpuRuntime::get().scan_split(split_files, types, unique_cols, stream, mr, scan_opts);
     for (std::size_t u = 0; u < unique_cols.size(); ++u) {
       accounting.columns[unique_cols[u]].rows_decoded += static_cast<std::int64_t>(scanned.total_rows);
     }
-
-    std::vector<std::unique_ptr<cudf::column>> out_columns;
-    out_columns.reserve(target_column_names.size());
-    std::vector<std::optional<std::size_t>> first_position(unique_cols.size());
-    for (auto const& name : target_column_names) {
-      auto const u = static_cast<std::size_t>(
-        std::distance(unique_cols.begin(), std::find(unique_cols.begin(), unique_cols.end(), name)));
-      if (!first_position[u].has_value()) {
-        first_position[u] = out_columns.size();
-        out_columns.push_back(std::move(scanned.unique_columns.at(u)));
-      } else {
-        out_columns.push_back(std::make_unique<cudf::column>(out_columns[*first_position[u]]->view(), stream, mr));
-      }
-    }
-    auto out_table = std::make_unique<cudf::table>(std::move(out_columns));
-    record_scan_counters(accounting, sources, target_column_names, out_table->view(), stream);
-    return out_table;
+    return finish_output_table(
+      std::move(scanned.unique_columns), std::move(scanned.rowid_column), scanned.total_rows, accounting);
   }
 
-  // 2. File scans on the cards, several at a time. Each output goes to device memory at once so its card buffer set
-  //    is free again before the split's other files need it.
+  // 2. Host-XRT path (`+KI1` / `+KI2`): file scans on the cards, staged to GPU memory.
+  flowcsd::espresso_scan_cpu_scope const main_cpu_scope{};
   std::atomic<std::size_t> next{0};
   std::exception_ptr first_error;
   std::mutex error_mutex;
   auto worker = [&] {
+    flowcsd::espresso_scan_cpu_scope const worker_cpu_scope{};
     cudaEvent_t copied{};
     check_cuda(cudaEventCreateWithFlags(&copied, cudaEventDisableTiming), "cudaEventCreate");
     for (std::size_t s = next++; s < sources.size(); s = next++) {
@@ -1982,21 +2177,25 @@ std::unique_ptr<cudf::table> materialize_csd_fpga(std::span<parquet_source const
         nvtx_scoped_range const range{"flowcsd::csd_host_to_gpu"};
         auto const main_bytes  = result->stats().main_data_beats * 64;
         auto const chars_bytes = result->stats().chars_data_beats * 64;
-        outputs[s].main        = rmm::device_buffer(main_bytes, stream, mr);
-        outputs[s].chars       = rmm::device_buffer(chars_bytes, stream, mr);
-        if (main_bytes) {
-          check_cuda(cudaMemcpyAsync(outputs[s].main.data(), result->main(), main_bytes, cudaMemcpyHostToDevice,
-                                     stream.get()),
-                     "main output copy");
+        auto const idx_bytes   = static_cast<std::uint64_t>(result->stats().index_records) * 64;
+        {
+          flowcsd::espresso_stage_scope const h2d_scope{flowcsd::espresso_stage::pcie_transfer};
+          outputs[s].main  = rmm::device_buffer(main_bytes, stream, mr);
+          outputs[s].chars = rmm::device_buffer(chars_bytes, stream, mr);
+          if (main_bytes) {
+            check_cuda(cudaMemcpyAsync(outputs[s].main.data(), result->main(), main_bytes, cudaMemcpyHostToDevice,
+                                       stream.get()),
+                       "main output copy");
+          }
+          if (chars_bytes) {
+            check_cuda(cudaMemcpyAsync(outputs[s].chars.data(), result->chars(), chars_bytes, cudaMemcpyHostToDevice,
+                                       stream.get()),
+                       "chars output copy");
+          }
+          check_cuda(cudaEventRecord(copied, stream.get()), "cudaEventRecord");
+          check_cuda(cudaEventSynchronize(copied), "cudaEventSynchronize");
         }
-        if (chars_bytes) {
-          check_cuda(cudaMemcpyAsync(outputs[s].chars.data(), result->chars(), chars_bytes, cudaMemcpyHostToDevice,
-                                     stream.get()),
-                     "chars output copy");
-        }
-        // The pinned card buffers go back to the runtime when `result` dies; wait for the copies first.
-        check_cuda(cudaEventRecord(copied, stream.get()), "cudaEventRecord");
-        check_cuda(cudaEventSynchronize(copied), "cudaEventSynchronize");
+        flowcsd::add_espresso_flow_bytes(flowcsd::espresso_flow::pcie_to_gpu, main_bytes + chars_bytes + idx_bytes);
         outputs[s].index = result->index();
       } catch (...) {
         std::lock_guard const lock(error_mutex);
@@ -2013,36 +2212,67 @@ std::unique_ptr<cudf::table> materialize_csd_fpga(std::span<parquet_source const
   }
   if (first_error) { std::rethrow_exception(first_error); }
 
-  // 3. Output sizes per column, and one region copy per projected chunk.
+  // 3. Output sizes per column, `REGION_BITVECTOR` row totals, and region placement.
   auto const& footer = *sources.front().metadata;
   std::vector<cudf::data_type> types;
   for (auto const& name : unique_cols) { types.push_back(csd_cudf_type(footer, name)); }
   std::vector<std::uint64_t> rows(unique_cols.size(), 0), chars(unique_cols.size(), 0);
+  std::uint64_t total_bv_rows = 0;
+  std::vector<csd::GpuHostBitvectorSlice> bv_slices;
   bool const compact = csd_compact_enabled();
-  std::vector<csd_placed_region> placed;
+  std::vector<csd_placed_region> placed_compact, placed_plain;
+  std::vector<std::vector<csd_raw_string_region>> raw_str_regions(unique_cols.size());
   for (std::size_t s = 0; s < sources.size(); ++s) {
-    std::size_t seen = 0;
+    std::size_t seen        = 0;
+    std::size_t bv_rg_ord   = 0;
+    std::uint32_t const cid = emit_csd_rowids ? csd::card_index_of_mount_path(path_of(sources[s])) : 0u;
     for (auto const& r : outputs[s].index) {
-      if (r.kind == csd::REGION_BITVECTOR) { continue; }
+      if (r.kind == csd::REGION_BITVECTOR) {
+        if (emit_csd_rowids && bv_rg_ord < sources[s].row_group_indices.size()) {
+          auto const rg_idx = static_cast<std::uint32_t>(sources[s].row_group_indices[bv_rg_ord]);
+          auto const* bv_ptr = static_cast<std::uint8_t const*>(outputs[s].main.data()) + r.main_offset;
+          std::uint64_t const id_up = (std::uint64_t(cid) << 56) |
+                                      (std::uint64_t(sources[s].file_table_index) << 40) |
+                                      (std::uint64_t(rg_idx) << 32);
+          bv_slices.push_back({bv_ptr, r.elements, r.selected, total_bv_rows, id_up});
+        }
+        total_bv_rows += r.selected;
+        ++bv_rg_ord;
+        continue;
+      }
       auto const found = outputs[s].column_of_chunk.find(r.chunk_id);
       if (found == outputs[s].column_of_chunk.end()) { csd_fail("index names a chunk the request did not project"); }
-      auto const u    = found->second;
-      bool const text = types[u].id() == cudf::type_id::STRING;
+      auto const u          = found->second;
+      bool const text       = types[u].id() == cudf::type_id::STRING;
+      bool const expect_cmp = compact && (col_forced_raw[u] == 0u);
       if (r.kind == csd::REGION_DICT && (r.flags & csd::FLAG_PLAIN_VALUES)) {
         csd_fail(unique_cols[u] + ": dictionary chunk with plain pages in " + path_of(sources[s]));
       }
-      if (text ? !(r.kind == csd::REGION_STRING || (compact && r.kind == csd::REGION_DICT && r.width == 0))
+      if (text ? !(r.kind == csd::REGION_STRING || (r.kind == csd::REGION_DICT && r.width == 0))
                : !(r.kind == csd::REGION_FIXED || r.kind == csd::REGION_DICT)) {
         csd_fail(unique_cols[u] + ": region kind " + std::to_string(r.kind) + " does not fit its cuDF type");
       }
-      if (!text && r.width != cudf::size_of(types[u])) {
-        csd_fail(unique_cols[u] + ": " + std::to_string(r.width) + "-byte values for a " +
-                 std::to_string(cudf::size_of(types[u])) + "-byte cuDF type");
+      if (!text) {
+        auto const expected_fpga_width = cudf::size_of(types[u]) == 8 ? 8u : 4u;
+        if (r.width != expected_fpga_width) {
+          csd_fail(unique_cols[u] + ": " + std::to_string(r.width) + "-byte values for a " +
+                   std::to_string(cudf::size_of(types[u])) + "-byte cuDF type");
+        }
       }
-      if (((r.flags & csd::FLAG_COMPACT_TILES) != 0) != compact) {
+      if (((r.flags & csd::FLAG_COMPACT_TILES) != 0) != expect_cmp) {
         csd_fail(unique_cols[u] + ": the region's compact-tile flag does not match FLOWCSD_CSD_COMPACT");
       }
-      placed.push_back({s, u, &r, rows[u], chars[u]});
+      if (expect_cmp) {
+        placed_compact.push_back({s, u, &r, rows[u], chars[u]});
+      } else if (text) {
+        auto const* m_ptr = static_cast<std::uint8_t const*>(outputs[s].main.data()) + r.main_offset;
+        auto const* c_ptr = r.chars_bytes != 0ULL
+                              ? (static_cast<std::uint8_t const*>(outputs[s].chars.data()) + r.chars_offset)
+                              : nullptr;
+        raw_str_regions[u].push_back({m_ptr, c_ptr, r.chars_bytes, r.kind, r.elements, r.dict_entries, rows[u]});
+      } else {
+        placed_plain.push_back({s, u, &r, rows[u], chars[u]});
+      }
       rows[u] += r.elements;
       chars[u] += r.chars_bytes;
       ++seen;
@@ -2054,30 +2284,46 @@ std::unique_ptr<cudf::table> materialize_csd_fpga(std::span<parquet_source const
     accounting.columns[unique_cols[u]].rows_decoded += static_cast<std::int64_t>(rows[u]);
   }
 
-  // 4. Output buffers and the regions' rows. Key Idea 2 unpacks compact tiles; Key Idea 1 copies plain regions (one
-  //    kernel) and string bytes (one device copy per region).
+  // 4. Output buffers and GPU region unpacking.
   std::vector<rmm::device_buffer> data(unique_cols.size()), offsets(unique_cols.size());
   for (std::size_t u = 0; u < unique_cols.size(); ++u) {
-    if (rows[u] >= std::uint64_t(std::numeric_limits<cudf::size_type>::max()) ||
-        chars[u] >= std::uint64_t(std::numeric_limits<std::int32_t>::max())) {
-      csd_fail(unique_cols[u] + " exceeds 32-bit cuDF row or string offsets");
+    if (rows[u] >= std::uint64_t(std::numeric_limits<cudf::size_type>::max())) {
+      csd_fail(unique_cols[u] + " exceeds 32-bit cuDF row count");
     }
     if (types[u].id() == cudf::type_id::STRING) {
       offsets[u] = rmm::device_buffer((rows[u] + 1) * sizeof(std::int32_t), stream, mr);
-      // Compact tiles carry the string bytes, so their chars buffers are sized on the GPU.
-      if (!compact) { data[u] = rmm::device_buffer(chars[u], stream, mr); }
       check_cuda(cudaMemsetAsync(offsets[u].data(), 0, sizeof(std::int32_t), stream.get()), "offsets[0]");
     } else {
       data[u] = rmm::device_buffer(rows[u] * cudf::size_of(types[u]), stream, mr);
     }
   }
-  if (compact) {
-    csd_decode_compact_regions(placed, outputs, types, unique_cols, data, offsets, stream, mr);
-  } else {
-    csd_copy_plain_regions(placed, outputs, types, data, offsets, stream, mr);
+  {
+    flowcsd::espresso_stage_scope const unpack_scope{flowcsd::espresso_stage::gpu_unpack};
+    if (!placed_compact.empty()) {
+      csd_decode_compact_regions(placed_compact, outputs, types, unique_cols, data, offsets, stream, mr);
+    }
+    if (!placed_plain.empty()) {
+      csd_copy_plain_regions(placed_plain, outputs, types, data, offsets, stream, mr);
+    }
+    for (std::size_t u = 0; u < unique_cols.size(); ++u) {
+      if (raw_str_regions[u].empty()) { continue; }
+      rmm::device_uvector<csd_raw_string_region> d_regs(raw_str_regions[u].size(), stream, mr);
+      check_cuda(cudaMemcpyAsync(d_regs.data(), raw_str_regions[u].data(),
+                                 raw_str_regions[u].size() * sizeof(csd_raw_string_region),
+                                 cudaMemcpyHostToDevice, stream.get()),
+                 "raw string region descriptors copy");
+      data[u] = unpack_csd_raw_string_column(
+        d_regs.data(), raw_str_regions[u].size(), rows[u], static_cast<std::int32_t*>(offsets[u].data()),
+        stream, mr, mr);
+    }
   }
 
-  // 5. Columns in target order; a repeated name is a copy of its first column.
+  std::unique_ptr<cudf::column> rowid_col;
+  if (emit_csd_rowids) {
+    rowid_col = csd::extract_rowids_from_bitvectors(bv_slices, total_bv_rows, stream, mr);
+  }
+
+  // 5. Materialize unique `cudf::column`s and splice any carrier / deferred outputs.
   std::vector<std::unique_ptr<cudf::column>> built(unique_cols.size());
   for (std::size_t u = 0; u < unique_cols.size(); ++u) {
     auto const n = static_cast<cudf::size_type>(rows[u]);
@@ -2093,21 +2339,309 @@ std::unique_ptr<cudf::table> materialize_csd_fpga(std::span<parquet_source const
       built[u] = std::make_unique<cudf::column>(types[u], n, std::move(data[u]), rmm::device_buffer{}, 0);
     }
   }
-  std::vector<std::unique_ptr<cudf::column>> out_columns;
-  std::vector<std::optional<std::size_t>> first_position(unique_cols.size());
-  for (auto const& name : target_column_names) {
-    auto const u = static_cast<std::size_t>(
-      std::distance(unique_cols.begin(), std::find(unique_cols.begin(), unique_cols.end(), name)));
-    if (!first_position[u].has_value()) {
-      first_position[u] = out_columns.size();
-      out_columns.push_back(std::move(built[u]));
-    } else {
-      out_columns.push_back(std::make_unique<cudf::column>(out_columns[*first_position[u]]->view(), stream, mr));
+  std::uint64_t const final_rows = !unique_cols.empty() ? rows[0] : total_bv_rows;
+  return finish_output_table(std::move(built), std::move(rowid_col), final_rows, accounting);
+}
+
+std::vector<std::unique_ptr<cudf::column>> materialize_csd_late_mat_bundle(
+  late_mat::csd_table_origin const& origin,
+  std::span<std::uint32_t const> col_positions,
+  std::span<cudf::data_type const> restored_types,
+  cudf::column_view const& rowids,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  if (col_positions.size() != restored_types.size()) {
+    csd_fail("materialize_csd_late_mat_bundle: col_positions and restored_types size mismatch");
+  }
+  if (rowids.type().id() != cudf::type_id::UINT64) {
+    csd_fail("materialize_csd_late_mat_bundle: expected UINT64 rowids");
+  }
+
+  auto const original_count = static_cast<std::int64_t>(rowids.size());
+  std::vector<std::unique_ptr<cudf::column>> out_cols;
+  out_cols.reserve(col_positions.size());
+  if (original_count == 0) {
+    for (auto const& dt : restored_types) { out_cols.push_back(cudf::make_empty_column(dt)); }
+    return out_cols;
+  }
+  if (origin.file_paths.empty() || origin.file_paths.size() != origin.file_metadatas.size() ||
+      origin.file_paths.size() != origin.original_schemas.size()) {
+    csd_fail("materialize_csd_late_mat_bundle: malformed csd_table_origin metadata");
+  }
+
+  csd_fpga_open_once();
+  flowcsd::add_espresso_count(flowcsd::espresso_count::late_mat_pass2_calls, 1);
+
+  // 1. Sort & deduplicate the surviving 64-bit `(card_idx, file_idx, rg_idx, row_in_rg)` rowids on the GPU.
+  auto const sorted = sirius::codegen::sort_unique_global_ids(rowids.data<std::uint64_t>(), original_count, stream, mr);
+
+  // 2. Enumerate the table's row groups in canonical `(card_idx, file_idx, rg_idx)` ascending order so the GPU binary
+  //    search and the Pass-2 `GpuRuntime::scan_split` output share identical row ordering.
+  std::vector<csd::GpuLateMatTableRg> table_rgs;
+  for (std::size_t f = 0; f < origin.file_paths.size(); ++f) {
+    std::uint32_t const cid = csd_ki3_enabled() ? csd::GpuRuntime::get().card_of_path(origin.file_paths[f])
+                                                : csd::card_index_of_mount_path(origin.file_paths[f]);
+    auto const& footer      = *origin.file_metadatas[f];
+    for (std::size_t rg = 0; rg < footer.row_groups.size(); ++rg) {
+      std::uint64_t const upper = (std::uint64_t(cid) << 24) | (std::uint64_t(f) << 8) | std::uint64_t(rg);
+      table_rgs.push_back({upper, cid, std::uint32_t(f), std::uint32_t(rg),
+                           std::uint32_t(footer.row_groups[rg].num_rows)});
     }
   }
-  auto out_table = std::make_unique<cudf::table>(std::move(out_columns));
-  record_scan_counters(accounting, sources, target_column_names, out_table->view(), stream);
-  return out_table;
+  std::sort(table_rgs.begin(), table_rgs.end(), [](auto const& a, auto const& b) {
+    return a.rg_upper_key < b.rg_upper_key;
+  });
+
+  // 3. Build `64 B`-aligned `<= 128 KiB` row-group survival bitmaps on the GPU, skipping all `0`-survivor row groups.
+  auto bm_plan = csd::build_late_mat_rg_bitmaps(
+    static_cast<std::uint64_t const*>(sorted.ids.data()),
+    static_cast<std::int32_t const*>(sorted.count_dev.data()),
+    table_rgs,
+    stream,
+    mr);
+  if (bm_plan.unique_count == 0 || bm_plan.touched_rgs.empty()) {
+    csd_fail("materialize_csd_late_mat_bundle: non-empty rowids produced zero touched row groups");
+  }
+  flowcsd::add_espresso_count(flowcsd::espresso_count::late_mat_pass2_rgs, bm_plan.touched_rgs.size());
+  flowcsd::add_espresso_count(flowcsd::espresso_count::late_mat_pass2_rows, bm_plan.unique_count);
+
+  // 4. Resolve unique deferred column names and build Pass-2 `BITMAP_LOAD = 1` requests ONLY for touched row groups.
+  std::vector<std::string> requested_names;
+  requested_names.reserve(col_positions.size());
+  std::vector<std::string> unique_cols;
+  for (auto const pos : col_positions) {
+    if (pos >= origin.column_names.size()) { csd_fail("deferred column_pos out of range in csd_table_origin"); }
+    auto const& name = origin.column_names[pos];
+    requested_names.push_back(name);
+    if (std::find(unique_cols.begin(), unique_cols.end(), name) == unique_cols.end()) {
+      unique_cols.push_back(name);
+    }
+  }
+  auto const& first_footer = *origin.file_metadatas.front();
+  std::vector<cudf::data_type> unique_types;
+  unique_types.reserve(unique_cols.size());
+  for (auto const& name : unique_cols) { unique_types.push_back(csd_cudf_type(first_footer, name)); }
+  bool const allow_web_raw = (origin.table_name == "hits");
+
+  read_accounting accounting;
+  std::vector<csd::GpuSplitFileSlice> split_files;
+  std::unordered_map<std::uint32_t, std::unordered_set<std::string>> opt_cache;
+  for (std::size_t idx = 0; idx < bm_plan.touched_rgs.size();) {
+    std::uint32_t const f   = bm_plan.touched_rgs[idx].file_table_idx;
+    std::uint32_t const cid = bm_plan.touched_rgs[idx].card_idx;
+    auto const& footer      = *origin.file_metadatas[f];
+    auto opt_it             = opt_cache.find(f);
+    if (opt_it == opt_cache.end()) {
+      opt_it = opt_cache.emplace(f, csd_optional_columns(origin.original_schemas[f])).first;
+    }
+
+    csd::GpuSplitFileSlice fslice;
+    fslice.path           = origin.file_paths[f];
+    fslice.file_table_idx = f;
+    while (idx < bm_plan.touched_rgs.size() && bm_plan.touched_rgs[idx].card_idx == cid &&
+           bm_plan.touched_rgs[idx].file_table_idx == f) {
+      auto const& trg = bm_plan.touched_rgs[idx++];
+      csd::RowGroupJob rg_job{trg.rg_idx, trg.rg_num_rows, {}, trg.survivor_count};
+
+      // Predicate chunk 0: external GPU-built row-group survival bitmap (`BITMAP_LOAD = 1`).
+      std::uint64_t const needed  = (std::uint64_t(trg.rg_num_rows) + 7ULL) / 8ULL;
+      std::uint64_t const aligned = ((needed + 63ULL) / 64ULL) * 64ULL;
+      csd::ChunkJob bm_job;
+      bm_job.chunk_id             = 0;
+      bm_job.row_group            = trg.rg_idx;
+      bm_job.rows                 = trg.rg_num_rows;
+      bm_job.type                 = csd::PhysicalType::BYTE_ARRAY;
+      bm_job.snappy               = false;
+      bm_job.max_definition_level = 0;
+      bm_job.bytes                = aligned;
+      bm_job.predicate            = true;
+      bm_job.bitmap_mode          = 1;  // BITMAP_LOAD = 1
+      bm_job.has_device_bitmap    = true;
+      bm_job.device_bitmap_offset = trg.bitmap_offset;
+      rg_job.chunks.push_back(std::move(bm_job));
+
+      std::uint32_t chunk_id = 1;
+      for (std::size_t u = 0; u < unique_cols.size(); ++u) {
+        ColumnChunk const* chunk = nullptr;
+        rg_job.chunks.push_back(csd_chunk_job(
+          footer, static_cast<cudf::size_type>(trg.rg_idx), unique_cols[u], chunk_id++, false, opt_it->second,
+          allow_web_raw, &chunk));
+        auto const pages = data_page_count(chunk->meta_data);
+        accounting.add_chunk(*chunk, static_cast<std::int64_t>(trg.survivor_count),
+                             static_cast<std::uint64_t>(chunk->meta_data.total_compressed_size), pages, pages);
+      }
+      fslice.row_groups.push_back(std::move(rg_job));
+    }
+    split_files.push_back(std::move(fslice));
+  }
+
+  // 5. Execute SmartSSD Pass 2 into compact tiles & unpack unique surviving rows directly into GPU memory.
+  std::vector<std::unique_ptr<cudf::column>> unique_decoded;
+  if (csd_ki3_enabled()) {
+    csd::GpuSplitScanOptions scan_opts{};
+    scan_opts.is_late_mat_pass2    = true;
+    scan_opts.d_ext_bitmaps        = static_cast<std::uint8_t const*>(bm_plan.bitmaps.data());
+    scan_opts.d_ext_bitmaps_bytes  = bm_plan.bitmaps.size();
+    auto scanned                   = csd::GpuRuntime::get().scan_split(split_files, unique_types, unique_cols, stream, mr, scan_opts);
+    if (scanned.total_rows != bm_plan.unique_count) {
+      csd_fail("late_mat Pass 2 returned " + std::to_string(scanned.total_rows) + " rows, expected " +
+               std::to_string(bm_plan.unique_count));
+    }
+    unique_decoded = std::move(scanned.unique_columns);
+  } else {
+    // Host-XRT fallback when testing `FLOWCSD_CSD_LATE_MAT=1` without `FLOWCSD_CSD_KI3=1`: copy bitmaps to host.
+    std::vector<std::uint8_t> h_bm(bm_plan.bitmaps.size());
+    check_cuda(cudaMemcpyAsync(h_bm.data(), bm_plan.bitmaps.data(), h_bm.size(), cudaMemcpyDeviceToHost, stream.get()),
+               "copy pass2 bitmaps to host");
+    stream.sync();
+    std::vector<csd_file_output> outputs(split_files.size());
+    std::vector<std::uint8_t> col_forced_raw(std::max<std::size_t>(1, unique_cols.size()), 0);
+    for (std::size_t s = 0; s < split_files.size(); ++s) {
+      csd::FileScanRequest req{split_files[s].path, split_files[s].row_groups};
+      for (auto& rg : req.row_groups) {
+        std::size_t u = 0;
+        for (auto& ch : rg.chunks) {
+          if (ch.bitmap_mode != 0 && ch.has_device_bitmap) {
+            std::uint64_t const needed = (ch.rows + 7ULL) / 8ULL;
+            ch.external_bitmap.assign(h_bm.data() + ch.device_bitmap_offset,
+                                      h_bm.data() + ch.device_bitmap_offset + needed);
+            ch.has_device_bitmap = false;
+          } else if (!ch.predicate) {
+            if (ch.force_raw_chunk) { col_forced_raw[u] = 1u; }
+            outputs[s].column_of_chunk[ch.chunk_id] = u++;
+          }
+        }
+      }
+      auto const result      = csd::Runtime::get().scan(req);
+      auto const main_bytes  = result->stats().main_data_beats * 64;
+      auto const chars_bytes = result->stats().chars_data_beats * 64;
+      auto const idx_bytes   = static_cast<std::uint64_t>(result->stats().index_records) * 64;
+      {
+        flowcsd::espresso_stage_scope const h2d_scope{flowcsd::espresso_stage::pcie_transfer};
+        outputs[s].main  = rmm::device_buffer(main_bytes, stream, mr);
+        outputs[s].chars = rmm::device_buffer(chars_bytes, stream, mr);
+        if (main_bytes) {
+          check_cuda(cudaMemcpyAsync(outputs[s].main.data(), result->main(), main_bytes, cudaMemcpyHostToDevice,
+                                     stream.get()),
+                     "pass2 main copy");
+        }
+        if (chars_bytes) {
+          check_cuda(cudaMemcpyAsync(outputs[s].chars.data(), result->chars(), chars_bytes, cudaMemcpyHostToDevice,
+                                     stream.get()),
+                     "pass2 chars copy");
+        }
+        stream.sync();
+      }
+      flowcsd::add_espresso_flow_bytes(flowcsd::espresso_flow::pcie_to_gpu, main_bytes + chars_bytes + idx_bytes);
+      flowcsd::add_espresso_flow_bytes(flowcsd::espresso_flow::late_mat_pass2_pcie, main_bytes + chars_bytes + idx_bytes);
+      outputs[s].index = result->index();
+    }
+    std::vector<std::uint64_t> rows(unique_cols.size(), 0), chars(unique_cols.size(), 0);
+    bool const compact = csd_compact_enabled();
+    std::vector<csd_placed_region> placed_compact, placed_plain;
+    for (std::size_t s = 0; s < split_files.size(); ++s) {
+      for (auto const& r : outputs[s].index) {
+        if (r.kind == csd::REGION_BITVECTOR) { continue; }
+        auto const u          = outputs[s].column_of_chunk.at(r.chunk_id);
+        bool const expect_cmp = compact && (col_forced_raw[u] == 0u);
+        if (expect_cmp) {
+          placed_compact.push_back({s, u, &r, rows[u], chars[u]});
+        } else {
+          placed_plain.push_back({s, u, &r, rows[u], chars[u]});
+        }
+        rows[u] += r.elements;
+        chars[u] += r.chars_bytes;
+      }
+    }
+    if (!rows.empty() && rows[0] != bm_plan.unique_count) {
+      csd_fail("late_mat host Pass 2 returned " + std::to_string(rows[0]) + " rows, expected " +
+               std::to_string(bm_plan.unique_count));
+    }
+    std::vector<rmm::device_buffer> data(unique_cols.size()), offsets(unique_cols.size());
+    for (std::size_t u = 0; u < unique_cols.size(); ++u) {
+      bool const expect_cmp = compact && (col_forced_raw[u] == 0u);
+      if (unique_types[u].id() == cudf::type_id::STRING) {
+        offsets[u] = rmm::device_buffer((rows[u] + 1) * sizeof(std::int32_t), stream, mr);
+        if (!expect_cmp) { data[u] = rmm::device_buffer(chars[u], stream, mr); }
+        check_cuda(cudaMemsetAsync(offsets[u].data(), 0, sizeof(std::int32_t), stream.get()), "pass2 offsets[0]");
+      } else {
+        data[u] = rmm::device_buffer(rows[u] * cudf::size_of(unique_types[u]), stream, mr);
+      }
+    }
+    {
+      flowcsd::espresso_stage_scope const unpack_scope{flowcsd::espresso_stage::gpu_unpack};
+      if (!placed_compact.empty()) {
+        csd_decode_compact_regions(placed_compact, outputs, unique_types, unique_cols, data, offsets, stream, mr);
+      }
+      if (!placed_plain.empty()) {
+        csd_copy_plain_regions(placed_plain, outputs, unique_types, data, offsets, stream, mr);
+      }
+    }
+    unique_decoded.resize(unique_cols.size());
+    for (std::size_t u = 0; u < unique_cols.size(); ++u) {
+      auto const n = static_cast<cudf::size_type>(rows[u]);
+      if (unique_types[u].id() == cudf::type_id::STRING) {
+        auto off_col      = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32}, n + 1,
+                                                      std::move(offsets[u]), rmm::device_buffer{}, 0);
+        unique_decoded[u] = cudf::make_strings_column(n, std::move(off_col), std::move(data[u]), 0, rmm::device_buffer{});
+      } else {
+        unique_decoded[u] = std::make_unique<cudf::column>(unique_types[u], n, std::move(data[u]), rmm::device_buffer{}, 0);
+      }
+    }
+  }
+
+  // Record Pass-2 scan counters (chunk_bytes_full, nvme_read_requested, decoded_materialized).
+  {
+    std::vector<cudf::column_view> views;
+    views.reserve(unique_decoded.size());
+    for (auto const& c : unique_decoded) { views.push_back(c->view()); }
+    cudf::table_view const unique_tv(views);
+    double dec_bytes = 0.0;
+    for (std::size_t u = 0; u < unique_cols.size(); ++u) {
+      auto const& acc  = accounting.columns[unique_cols[u]];
+      double const bpr = decoded_bytes_per_row(unique_tv.column(static_cast<cudf::size_type>(u)), acc, stream);
+      dec_bytes += static_cast<double>(acc.rows_decoded) * bpr;
+      flowcsd::add_bytes(flowcsd::byte_counter::chunk_bytes_full, acc.scan.chunk_bytes_full);
+      flowcsd::add_bytes(flowcsd::byte_counter::nvme_read_requested, acc.scan.nvme_read_requested);
+      flowcsd::add_count(flowcsd::event_counter::pages_total, acc.scan.pages_total);
+      flowcsd::add_count(flowcsd::event_counter::pages_read, acc.scan.pages_read);
+      flowcsd::add_column_scan(origin.table_name + "." + unique_cols[u], acc.scan);
+    }
+    flowcsd::add_bytes(flowcsd::byte_counter::decoded_materialized, static_cast<std::uint64_t>(dec_bytes));
+    flowcsd::add_count(flowcsd::event_counter::row_groups_read, bm_plan.touched_rgs.size());
+  }
+
+  // 6. Reorder unique columns back to caller order & `cudf::gather` by `restore_rank` to restore join row order/fan-out.
+  cudf::column_view const rank_view(cudf::data_type{cudf::type_id::INT32},
+                                    static_cast<cudf::size_type>(original_count),
+                                    sorted.restore_rank.data(),
+                                    nullptr,
+                                    0);
+  std::vector<cudf::column_view> gather_src_views;
+  gather_src_views.reserve(unique_decoded.size());
+  for (auto const& c : unique_decoded) { gather_src_views.push_back(c->view()); }
+  std::unique_ptr<cudf::table> gathered;
+  {
+    flowcsd::espresso_stage_scope const gather_scope{flowcsd::espresso_stage::gpu_unpack};
+    gathered = cudf::gather(
+      cudf::table_view{gather_src_views}, rank_view, cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+    stream.sync();
+  }
+  auto gathered_cols = gathered->release();
+
+  std::vector<std::optional<std::size_t>> first_out(unique_cols.size());
+  for (auto const& name : requested_names) {
+    auto const u = static_cast<std::size_t>(
+      std::distance(unique_cols.begin(), std::find(unique_cols.begin(), unique_cols.end(), name)));
+    if (!first_out[u].has_value()) {
+      first_out[u] = out_cols.size();
+      out_cols.push_back(std::move(gathered_cols.at(u)));
+    } else {
+      out_cols.push_back(std::make_unique<cudf::column>(out_cols[*first_out[u]]->view(), stream, mr));
+    }
+  }
+  return out_cols;
 }
 
 }  // namespace sirius::op::scan

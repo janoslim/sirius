@@ -46,10 +46,16 @@ struct ChunkJob {
   PhysicalType type = PhysicalType::INT32;
   bool snappy = false;
   std::uint32_t max_definition_level = 0;
-  std::uint64_t file_offset = 0;  ///< first byte of the chunk (its dictionary page if it has one)
-  std::uint64_t bytes = 0;        ///< total compressed size of the chunk
-  bool predicate = false;         ///< true: evaluate `intervals` (or external bitmap) into the row-group bit-vector
+  std::uint64_t file_offset = 0;         ///< first byte of the chunk (its dictionary page if it has one)
+  std::uint64_t bytes = 0;               ///< total compressed size of the chunk
+  std::uint64_t uncompressed_bytes = 0;  ///< total uncompressed size of the chunk (for BAR1 wave/slice sizing)
+  bool predicate = false;                ///< true: evaluate `intervals` (or external bitmap) into the row-group bit-vector
   std::uint8_t bitmap_mode = 0;   ///< 0: column chunk, 1: external bitmap LOAD, 2: external bitmap AND
+  /// When true on a projected chunk, override `compact_tiles_mode` to `0` (raw stream) for ONLY this chunk so strings
+  /// `> 128 B` stream out via `chars_gearbox` without hitting the transcoder's 128 B per-string limit.
+  bool force_raw_chunk = false;
+  bool has_device_bitmap = false;              ///< GPU-resident external bitmap (`GpuSplitScanOptions::d_ext_bitmaps`)
+  std::uint32_t device_bitmap_offset = 0;      ///< byte offset into `d_ext_bitmaps` (`64 B`-aligned)
   std::vector<std::uint8_t> external_bitmap;  ///< host-side bitmap (placed 64 B-aligned in card DRAM after extents)
   std::vector<Interval> intervals;
 };
@@ -59,6 +65,7 @@ struct RowGroupJob {
   std::uint32_t row_group = 0;
   std::uint64_t rows = 0;
   std::vector<ChunkJob> chunks;
+  std::uint32_t expected_surviving_rows = 0;  ///< known survivor count in Pass-2 `BITMAP_LOAD` (`0` = unknown)
 };
 
 struct FileScanRequest {
@@ -136,16 +143,15 @@ class Runtime {
  public:
   struct Options {
     std::string xclbin_path;                         ///< the engine bitstream (already programmed or loaded here)
-    unsigned slots_per_card       = 4;
+    unsigned slots_per_card       = 3;
     /// Key Idea 2: ask for compact tiles (job header mode 2) and write the static FSST symbol table
     /// (csd_fsst_static_table.hpp) into the transcoder before every scan. Needs a bitstream built with the
     /// transcoder; a Key Idea 1 bitstream answers with an engine error code. Set it with `use_compact_tiles()`.
     bool compact_tiles             = false;
     std::uint32_t compact_tiles_mode = 0;  ///< 0: raw rows, 2: v3 static FSST, 3: v3 Len-BP+raw, 4: v5 Delta-FOR+ROM-FSST, 5: v5 Value-FOR+ROM-FSST
-    // Sizes cover every SF100 Q1-Q22 file scan: the largest input is 143,269,888 B (customer) and the largest chars
-    // output 130,509,632 B (q10 customer); 128 MiB input and 64 MiB chars slots failed 81 of 7,709 file scans in the
-    // 2026-11-11 board check. Per card: 4 x (256 + 128 + 256) MiB = 2.5 GiB of the 4 GiB DRAM (P2P BAR is 8 GiB).
-    std::uint64_t input_slot_bytes = 256ULL << 20;   ///< card DRAM for one file's chunk extents
+    // Sizes cover every TPC-H SF100 file scan (<= 143 MiB) AND every ClickBench 1x file scan (<= 290 MiB in Q23 SELECT *).
+    // Per card: 3 x (384 + 128 + 256) MiB = 2.25 GiB (KI1) or 3 x (384 + 256 + 128) MiB = 2.25 GiB (KI2) of 4 GiB DRAM.
+    std::uint64_t input_slot_bytes = 384ULL << 20;   ///< card DRAM for one file's chunk extents
     std::uint64_t main_slot_bytes  = 128ULL << 20;   ///< card DRAM and pinned host memory, power of two
     std::uint64_t chars_slot_bytes = 256ULL << 20;   ///< card DRAM and pinned host memory, power of two
 

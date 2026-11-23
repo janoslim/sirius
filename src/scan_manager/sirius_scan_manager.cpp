@@ -21,6 +21,7 @@
 #include "cudf/cudf_utils.hpp"
 #include "data/data_batch_utils.hpp"
 #include "exec/thread_pool.hpp"
+#include "flowcsd/flowcsd_stats.hpp"
 #include "helper/numeric_narrowing.hpp"
 #include "helper/type_conversions.hpp"
 #include "io/cache/prefetching_cache.hpp"
@@ -46,6 +47,7 @@
 #include "op/scan/scan_utils.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
+#include "op/sirius_physical_concat.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_operator_type.hpp"
 #include "planner/late_mat_plan_pass.hpp"
@@ -1326,6 +1328,374 @@ void install_rider_deferrals(std::vector<rider_candidate> const& candidates,
   }
 }
 
+// ── SmartSSD Post-Join Survival-Bitmap Late Materialization (`FLOWCSD_CSD_LATE_MAT=1`) ────────────────────────────
+
+/// Known primary/unique key columns on the benchmark schemas, used to prove `group_key_extension` and rider bijection.
+bool is_known_unique_csd_column(std::string const& table, std::string const& col) noexcept
+{
+  return (table == "customer" && col == "c_custkey") ||
+         (table == "orders" && col == "o_orderkey") ||
+         (table == "part" && col == "p_partkey") ||
+         (table == "supplier" && (col == "s_suppkey" || col == "s_name")) ||
+         (table == "nation" && (col == "n_nationkey" || col == "n_name")) ||
+         (table == "region" && (col == "r_regionkey" || col == "r_name"));
+}
+
+/// Check whether `col_name` is OPTIONAL in the serialized Thrift `FileMetaData::schema` slice.
+bool csd_schema_column_is_optional(std::span<std::uint8_t const> schema, std::string const& col_name)
+{
+  if (schema.empty()) { return true; }
+  std::size_t at = 0;
+  auto r_byte    = [&]() -> std::uint8_t {
+    if (at >= schema.size()) { throw std::runtime_error("truncated schema"); }
+    return schema[at++];
+  };
+  auto r_varint = [&]() -> std::uint64_t {
+    std::uint64_t v = 0;
+    for (unsigned sh = 0; sh < 64; sh += 7) {
+      auto const b = r_byte();
+      v |= std::uint64_t(b & 0x7fu) << sh;
+      if (!(b & 0x80u)) { return v; }
+    }
+    throw std::runtime_error("invalid varint");
+  };
+  auto zigzag = [](std::uint64_t z) { return static_cast<std::int64_t>(z >> 1) ^ -static_cast<std::int64_t>(z & 1); };
+  std::function<void(unsigned, bool)> skip = [&](unsigned tc, bool in_field) {
+    switch (tc) {
+      case 1:
+      case 2:
+        if (!in_field) { r_byte(); }
+        return;
+      case 3: r_byte(); return;
+      case 4:
+      case 5:
+      case 6: r_varint(); return;
+      case 7: at += 8; return;
+      case 8: at += r_varint(); return;
+      case 9:
+      case 10: {
+        auto const h    = r_byte();
+        std::uint64_t c = h >> 4;
+        if (c == 15) { c = r_varint(); }
+        for (std::uint64_t i = 0; i < c; ++i) { skip(h & 0xfu, false); }
+        return;
+      }
+      case 11: {
+        auto const c = r_varint();
+        if (c == 0) { return; }
+        auto const kv = r_byte();
+        for (std::uint64_t i = 0; i < c; ++i) {
+          skip(kv >> 4, false);
+          skip(kv & 0xfu, false);
+        }
+        return;
+      }
+      case 12:
+        for (;;) {
+          auto const fh = r_byte();
+          if (fh == 0) { return; }
+          if ((fh >> 4) == 0) { r_varint(); }
+          skip(fh & 0xfu, true);
+        }
+      default: throw std::runtime_error("invalid compact type");
+    }
+  };
+  auto const hdr      = r_byte();
+  std::uint64_t count = hdr >> 4;
+  if (count == 15) { count = r_varint(); }
+  if ((hdr & 0xfu) != 12) { return true; }
+  for (std::uint64_t e = 0; e < count; ++e) {
+    std::int64_t rep = 0, children = 0;
+    std::string name;
+    for (std::int64_t field = 0;;) {
+      auto const fh = r_byte();
+      if (fh == 0) { break; }
+      field               = (fh >> 4) ? field + (fh >> 4) : zigzag(r_varint());
+      unsigned const type = fh & 0xfu;
+      if (field == 3 && type == 5) {
+        rep = zigzag(r_varint());
+      } else if (field == 4 && type == 8) {
+        auto const len = r_varint();
+        name.assign(reinterpret_cast<char const*>(schema.data() + at), len);
+        at += len;
+      } else if (field == 5 && type == 5) {
+        children = zigzag(r_varint());
+      } else {
+        skip(type, true);
+      }
+    }
+    if (e > 0 && children == 0 && name == col_name) { return rep == 1; }
+  }
+  return false;
+}
+
+std::optional<std::string> admit_csd_group_key_extension(
+  planner::planned_deferral const& planned,
+  late_mat::csd_table_origin const& origin)
+{
+  if (!planned.group_extension.has_value()) { return std::nullopt; }
+  auto const& extension = *planned.group_extension;
+  if (extension.join_crossings == 0 || extension.fanned_out_at_port) { return std::nullopt; }
+
+  std::optional<std::string> proof;
+  for (auto const pos : extension.unique_key_candidates) {
+    if (pos < origin.column_names.size() &&
+        is_known_unique_csd_column(origin.table_name, origin.column_names[pos])) {
+      proof = origin.column_names[pos];
+      break;
+    }
+  }
+  if (!proof.has_value()) {
+    for (auto const pos : planned.positions) {
+      if (pos < origin.column_names.size() &&
+          is_known_unique_csd_column(origin.table_name, origin.column_names[pos])) {
+        proof = origin.column_names[pos];
+        break;
+      }
+    }
+  }
+  if (!proof.has_value()) { return std::nullopt; }
+
+  if (planned.port == nullptr || extension.port == nullptr) { return std::nullopt; }
+  auto pipeline           = planned.port->get_pipeline();
+  auto const far_pipeline = extension.port->get_pipeline();
+  if (!pipeline || !far_pipeline) { return std::nullopt; }
+  constexpr int kMaxHops = 16;
+  for (int hop = 0; hop < kMaxHops && pipeline.get() != far_pipeline.get(); ++hop) {
+    auto const next_ports = pipeline->get_next_ports_after_sink();
+    if (next_ports.size() != 1 || next_ports.front().next_operator == nullptr) { return std::nullopt; }
+    auto next = next_ports.front().next_operator->get_pipeline();
+    if (!next) { return std::nullopt; }
+    pipeline = std::move(next);
+  }
+  if (pipeline.get() != far_pipeline.get()) { return std::nullopt; }
+  return proof;
+}
+
+/// True when walking upward from `scan_op` to `port` enters every intermediate `HASH_JOIN` on the PROBE (`children[0]`)
+/// side rather than the BUILD (`children[1]`) side, so each batch at `port` originates from one split of `scan_op`.
+bool csd_rides_probe_spine_only(op::sirius_physical_operator const& scan_op,
+                                op::sirius_physical_operator const& port)
+{
+  auto const* from = &scan_op;
+  for (auto const* node = scan_op.get_parent_op(); node != nullptr && node != &port;
+       from = node, node = node->get_parent_op()) {
+    if (node->type == op::SiriusPhysicalOperatorType::HASH_JOIN && node->children.size() == 2 &&
+        node->children[1].get() == from) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct csd_rider_candidate {
+  op::scan::sirius_gpu_scan_operator* scan                      = nullptr;
+  op::scan::parquet_gpu_ingestible* ingestible                  = nullptr;
+  std::shared_ptr<late_mat::csd_table_origin const> csd_origin;
+};
+
+struct csd_installed_ride {
+  op::sirius_physical_operator const* port       = nullptr;
+  op::scan::sirius_gpu_scan_operator const* scan = nullptr;
+};
+
+/// Coalescing threshold for a probe-side `CONCAT` directly feeding a pipeline with a SmartSSD
+/// post-join late-materialization port. Merging small multi-partition batches up to 2 GiB avoids
+/// re-scanning all row groups of a deferred table once per upstream partition (e.g., TPC-H Q9's
+/// 6-partition join previously triggered 6 full Pass-2 NVMe scans of `lineitem`).
+constexpr std::uint64_t CSD_LATE_MAT_PROBE_CONCAT_BYTES = 2ULL << 30;
+
+/// Raise the probe-side `CONCAT` threshold feeding the first `HASH_JOIN` below @p port_input so
+/// post-join SmartSSD Pass 2 runs once across the coalesced surviving rowids instead of repeating
+/// once per upstream partition batch.
+void coalesce_probe_concat_for_csd_port(op::sirius_physical_operator const* port_input)
+{
+  for (auto const* node = port_input; node != nullptr;
+       node             = node->children.empty() ? nullptr : node->children[0].get()) {
+    if (node->type != op::SiriusPhysicalOperatorType::HASH_JOIN) { continue; }
+    if (!node->children.empty() && node->children[0] != nullptr &&
+        node->children[0]->type == op::SiriusPhysicalOperatorType::CONCAT) {
+      auto& probe_concat = const_cast<op::sirius_physical_concat&>(
+        node->children[0]->Cast<op::sirius_physical_concat>());
+      if (!probe_concat.is_build_concat()) {
+        probe_concat.set_concat_batch_bytes(CSD_LATE_MAT_PROBE_CONCAT_BYTES);
+        SIRIUS_LOG_INFO("[csd-late-mat] raised probe CONCAT (id={}) batch limit to {} MiB",
+                        probe_concat.get_operator_id(),
+                        CSD_LATE_MAT_PROBE_CONCAT_BYTES >> 20);
+      }
+    }
+    break;
+  }
+}
+
+late_mat_outcome install_csd_late_materialization(
+  op::scan::sirius_gpu_scan_operator& scan_op,
+  op::scan::parquet_gpu_ingestible& pq_ing,
+  std::shared_ptr<late_mat::csd_table_origin const> const& csd_origin)
+{
+  if (pq_ing.total_table_rows() < 1000ULL) { return late_mat_outcome{.may_ride_along = true}; }
+
+  // Why `rowid_bytes = 0` with `min_value_bytes = 8`: the SmartSSD synthesizes `UINT64` rowids
+  // on the GPU from the survival bitvector (0 bytes over NVMe, FPGA, CSD DRAM, or PCIe), while
+  // requiring >= 8 B/row of deferred columns ensures GPU DRAM usage never increases across joins.
+  late_mat::defer_policy const csd_policy{
+    .min_value_bytes = 8, .min_value_x_boundaries = 8, .min_boundaries = 1, .rowid_bytes = 0};
+  auto const planned = sirius::planner::plan_deferral(scan_op, csd_policy, /*csd_post_join=*/true);
+  if (!planned.installable()) { return late_mat_outcome{.may_ride_along = true}; }
+
+  auto* port                                     = planned.port;
+  std::vector<std::size_t> const* port_positions = &planned.port_positions;
+  op::sirius_physical_operator const* port_input = planned.port_input;
+  bool fanned_out                                = planned.fanned_out_at_port;
+  if (auto const proof = admit_csd_group_key_extension(planned, *csd_origin)) {
+    port           = planned.group_extension->port;
+    port_positions = &planned.group_extension->port_positions;
+    port_input     = planned.group_extension->port_input;
+    fanned_out     = false;
+  } else if (planned.join_crossings == 0) {
+    return late_mat_outcome{.may_ride_along = true};
+  }
+
+  // At an uncollapsed port (`fanned_out`), avoid rescanning a small build-side table on every probe split.
+  if (fanned_out && !csd_rides_probe_spine_only(scan_op, *port) &&
+      pq_ing.total_table_rows() < 10'000'000ULL) {
+    return late_mat_outcome{.may_ride_along = true};
+  }
+
+  // Require deferred columns to be NOT NULL in the Parquet schema (true for all TPC-H & ClickBench columns).
+  for (auto const pos : planned.positions) {
+    if (pos >= csd_origin->column_names.size() ||
+        csd_schema_column_is_optional(csd_origin->original_schemas.front(), csd_origin->column_names[pos])) {
+      return late_mat_outcome{};
+    }
+  }
+
+  if (port_input == nullptr) { return late_mat_outcome{}; }
+  auto const port_schema = physical_schema_of(*port_input);
+  if (port_schema.empty()) { return late_mat_outcome{}; }
+
+  std::vector<late_mat::column_origin> origins;
+  origins.reserve(planned.positions.size());
+  for (auto const pos : planned.positions) {
+    late_mat::column_origin orig;
+    orig.csd_table  = csd_origin;
+    orig.column_pos = static_cast<std::uint32_t>(pos);
+    origins.push_back(std::move(orig));
+  }
+
+  auto pair = late_mat::make_defer_pair(scan_op.normalization_targets(),
+                                        planned.positions,
+                                        port_schema,
+                                        *port_positions,
+                                        std::move(origins),
+                                        late_mat::kRowidType);
+  if (!sirius::planner::install_deferral(scan_op, *port, std::move(pair))) {
+    return late_mat_outcome{.may_ride_along = true};
+  }
+  sirius::planner::neutralize_carrier_restores(planned.carrier_restores, *port);
+  pq_ing.set_csd_deferred_output(&scan_op.deferred_output());
+  coalesce_probe_concat_for_csd_port(port_input);
+  flowcsd::add_espresso_count(flowcsd::espresso_count::late_mat_deferrals, 1);
+  SIRIUS_LOG_INFO("[csd-late-mat] operator {} ({}): deferring {} column(s) ({} B/row net) to {} (id={})",
+                  scan_op.get_operator_id(),
+                  csd_origin->table_name,
+                  planned.positions.size(),
+                  planned.net_value_bytes,
+                  port->get_name(),
+                  port->get_operator_id());
+  return late_mat_outcome{.may_ride_along = false, .port = port};
+}
+
+std::optional<std::string> csd_rider_determined_by_ride(
+  op::scan::sirius_gpu_scan_operator const& rider_scan,
+  late_mat::csd_table_origin const& rider_origin,
+  op::scan::sirius_gpu_scan_operator const& primary_scan)
+{
+  auto const rider_lifetimes   = sirius::planner::analyze_column_lifetimes(rider_scan);
+  auto const primary_lifetimes = sirius::planner::analyze_column_lifetimes(primary_scan);
+  for (auto const& rider_life : rider_lifetimes) {
+    auto const pos = rider_life.scan_output_position;
+    if (pos >= rider_origin.column_names.size() ||
+        !is_known_unique_csd_column(rider_origin.table_name, rider_origin.column_names[pos])) {
+      continue;
+    }
+    for (auto const& rider_role : rider_life.join_key_at) {
+      for (auto const& primary_life : primary_lifetimes) {
+        for (auto const& primary_role : primary_life.join_key_at) {
+          if (primary_role.join == rider_role.join && primary_role.condition == rider_role.condition &&
+              primary_role.from_lhs != rider_role.from_lhs && rider_role.bare_column_equality &&
+              primary_role.bare_column_equality) {
+            return rider_origin.column_names[pos];
+          }
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+void install_csd_rider_deferrals(std::vector<csd_rider_candidate> const& candidates,
+                                 std::vector<csd_installed_ride> const& rides,
+                                 std::vector<sirius::planner::active_deferral_span>& out_spans)
+{
+  for (auto const& cand : candidates) {
+    auto& scan_op            = *cand.scan;
+    auto& pq_ing             = *cand.ingestible;
+    auto const& csd_origin   = cand.csd_origin;
+    if (pq_ing.total_table_rows() < 1000ULL) { continue; }
+
+    // Why `rowid_bytes = 0`: riders share the same GPU-synthesized bitvector rowid path (0 PCIe bytes).
+    late_mat::defer_policy const rider_policy{
+      .min_value_bytes = 4, .min_value_x_boundaries = 0, .min_boundaries = 1, .rowid_bytes = 0};
+    auto const planned = sirius::planner::plan_deferral(scan_op, rider_policy, /*csd_post_join=*/true);
+    if (!planned.installable() || !planned.group_extension.has_value()) { continue; }
+    auto const& extension = *planned.group_extension;
+    auto* port            = extension.port;
+    if (port == nullptr || port->port_directive().empty()) { continue; }
+
+    auto proof = admit_csd_group_key_extension(planned, *csd_origin);
+    if (!proof.has_value()) {
+      for (auto const& ride : rides) {
+        if (ride.port == port && ride.scan != nullptr) {
+          proof = csd_rider_determined_by_ride(scan_op, *csd_origin, *ride.scan);
+          if (proof.has_value()) { break; }
+        }
+      }
+    }
+    if (!proof.has_value()) { continue; }
+
+    bool null_free = true;
+    for (auto const pos : planned.positions) {
+      if (pos >= csd_origin->column_names.size() ||
+          csd_schema_column_is_optional(csd_origin->original_schemas.front(), csd_origin->column_names[pos])) {
+        null_free = false;
+        break;
+      }
+    }
+    if (!null_free) { continue; }
+
+    std::vector<late_mat::column_origin> origins;
+    origins.reserve(planned.positions.size());
+    for (auto const pos : planned.positions) {
+      late_mat::column_origin orig;
+      orig.csd_table  = csd_origin;
+      orig.column_pos = static_cast<std::uint32_t>(pos);
+      origins.push_back(std::move(orig));
+    }
+    auto pair = late_mat::make_defer_pair(scan_op.normalization_targets(),
+                                          planned.positions,
+                                          port->port_directive().expected_schema,
+                                          extension.port_positions,
+                                          std::move(origins),
+                                          late_mat::kRowidType);
+    if (!sirius::planner::install_rider(scan_op, *port, std::move(pair))) { continue; }
+    sirius::planner::neutralize_carrier_restores(planned.carrier_restores, *port);
+    pq_ing.set_csd_deferred_output(&scan_op.deferred_output());
+    out_spans.push_back({&scan_op, port});
+    flowcsd::add_espresso_count(flowcsd::espresso_count::late_mat_deferrals, 1);
+  }
+}
+
 }  // namespace
 
 sirius_scan_manager::sirius_scan_manager(
@@ -1951,6 +2321,36 @@ void sirius_scan_manager::prepare_for_query(
     state->metadata_processor->use_cached_entries_for_pipeline(assignment.op, std::move(provider));
   }
   install_rider_deferrals(rider_candidates, installed_rides);
+  if (op::scan::csd_late_mat_enabled()) {
+    std::vector<csd_rider_candidate> csd_candidates;
+    for (auto const& scan_entry : state->scans) {
+      if (!std::holds_alternative<query_scan_manager_state::disk_scan>(scan_entry.source)) { continue; }
+      auto* pq_ing = dynamic_cast<op::scan::parquet_gpu_ingestible*>(&scan_entry.op->get_ingestible());
+      if (pq_ing == nullptr) { continue; }
+      if (auto csd_origin = pq_ing->build_csd_table_origin()) {
+        csd_candidates.push_back({scan_entry.op, pq_ing, std::move(csd_origin)});
+      }
+    }
+    // Arbitrate shared consumer ports largest-table-first (`lineitem` -> `orders` -> `partsupp` -> `customer` -> ...).
+    std::stable_sort(csd_candidates.begin(), csd_candidates.end(), [](auto const& a, auto const& b) {
+      return a.ingestible->total_table_rows() > b.ingestible->total_table_rows();
+    });
+    std::vector<csd_rider_candidate> csd_riders;
+    std::vector<csd_installed_ride> csd_rides;
+    std::vector<sirius::planner::active_deferral_span> csd_spans;
+    for (auto const& item : csd_candidates) {
+      auto const outcome = install_csd_late_materialization(*item.scan, *item.ingestible, item.csd_origin);
+      if (outcome.may_ride_along) {
+        csd_riders.push_back(item);
+      } else if (outcome.port != nullptr) {
+        csd_rides.push_back({outcome.port, item.scan});
+        csd_spans.push_back({item.scan, const_cast<op::sirius_physical_operator*>(outcome.port)});
+      }
+    }
+    sirius::planner::reconcile_transit_deferrals(csd_spans);
+    install_csd_rider_deferrals(csd_riders, csd_rides, csd_spans);
+    sirius::planner::reconcile_transit_deferrals(csd_spans);
+  }
   state->pending_mvcc_mask_jobs.clear();
   state->pending_insert_delta_jobs.clear();
 

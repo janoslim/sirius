@@ -350,6 +350,19 @@ class parquet_gpu_ingestible : public gpu_ingestible {
 
   std::unique_ptr<batch_coalescer> create_batch_coalescer() const override;
 
+  void ensure_metadata_prepared() override;
+
+  /// Build the SmartSSD table origin (`file_paths`, `file_metadatas`, `original_schemas`, scan output `column_names`)
+  /// after `ensure_metadata_prepared()` has run; returns nullptr when the scan cannot participate in CSD late-mat.
+  [[nodiscard]] std::shared_ptr<late_mat::csd_table_origin const> build_csd_table_origin() const;
+
+  void set_csd_deferred_output(late_mat::deferred_scan_output const* deferred) noexcept
+  {
+    _csd_deferred_output = deferred;
+  }
+
+  [[nodiscard]] std::uint64_t total_table_rows() const noexcept { return _csd_total_table_rows; }
+
   [[nodiscard]] bool has_processed_all_metadata() const override;
 
   metadata_scan_task_t next_split_provider(io::ioctx_resolver resolve) override;
@@ -503,6 +516,13 @@ class parquet_gpu_ingestible : public gpu_ingestible {
   std::once_flag _ki3_planned_once;
   std::vector<std::unique_ptr<scan_info>> _ki3_planned_files;
   std::exception_ptr _ki3_plan_error;
+
+  // Retained per-file footers & raw schemas for post-join survival-bitmap CSD Pass 2 (`FLOWCSD_CSD_LATE_MAT=1`).
+  std::once_flag _csd_meta_once;
+  std::vector<std::shared_ptr<cudf::io::parquet::FileMetaData const>> _csd_file_metadatas;
+  std::vector<std::vector<std::uint8_t>> _csd_original_schemas;
+  std::uint64_t _csd_total_table_rows                       = 0;
+  late_mat::deferred_scan_output const* _csd_deferred_output = nullptr;
 
   // Dynamic join filters shared with the producing hash join; null when none are wired.
   // AST-capable filters are ANDed into the parquet reader filter; membership filtering happens in

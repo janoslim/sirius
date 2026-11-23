@@ -19,6 +19,7 @@
 #include "helper/numeric_narrowing.hpp"
 #include "late_mat/materialize.hpp"
 #include "late_mat/prepared_selection.hpp"
+#include "op/scan/parquet_materialize.hpp"
 #include "scan_manager/late_mat_resolver.hpp"
 #include "telemetry/nvtx.hpp"
 
@@ -68,6 +69,43 @@ void restore_bundle(std::vector<std::size_t> const& output_positions,
     throw std::runtime_error(
       "late_mat::materialize_at_port: the rowid column carries nulls; a null rowid must "
       "materialize a null value, which is not implemented");
+  }
+
+  // SmartSSD post-join survival-bitmap late materialization (`FLOWCSD_CSD_LATE_MAT=1`).
+  if (!origins.empty() && origins.front().csd_table != nullptr) {
+    auto const& csd_origin = origins.front().csd_table;
+    std::vector<std::uint32_t> col_positions;
+    col_positions.reserve(origins.size());
+    for (auto const& orig : origins) {
+      if (orig.csd_table != csd_origin) {
+        throw std::runtime_error(
+          "late_mat::materialize_at_port: CSD bundle mixes columns from different tables");
+      }
+      col_positions.push_back(orig.column_pos);
+    }
+    std::unique_ptr<cudf::column> widened;
+    if (rowids.type().id() == kNarrowRowidType) {
+      widened = cudf::cast(rowids, cudf::data_type{kRowidType}, stream, mr);
+    }
+    auto const ids = widened ? widened->view() : rowids;
+    auto produced_cols = op::scan::materialize_csd_late_mat_bundle(
+      *csd_origin, col_positions, restored_types, ids, stream, mr);
+    if (produced_cols.size() != output_positions.size()) {
+      throw std::runtime_error("late_mat::materialize_at_port: CSD Pass 2 column count mismatch");
+    }
+    for (std::size_t i = 0; i < output_positions.size(); ++i) {
+      auto produced = std::move(produced_cols[i]);
+      if (produced->type() != restored_types[i]) {
+        if (!sirius::can_restore_to(produced->type(), restored_types[i])) {
+          throw std::runtime_error("late_mat::materialize_at_port: CSD column " +
+                                   std::to_string(i) +
+                                   " came back as a different type than the scan gave up");
+        }
+        produced = sirius::cast_through_rep(produced->view(), restored_types[i], stream, mr);
+      }
+      restored_by_position.emplace(output_positions[i], std::move(produced));
+    }
+    return;
   }
 
   auto layout = scan_manager::resolve_pinned_layout(origins.front());

@@ -25,13 +25,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 
 namespace sirius::flowcsd::csd {
 
-inline constexpr std::uint32_t GPU_FOOTER_MAX_LEAF_COLS   = 32;
-inline constexpr std::uint32_t GPU_FOOTER_MAX_ROW_GROUPS  = 32;
+inline constexpr std::uint32_t GPU_FOOTER_MAX_LEAF_COLS   = 128;
+inline constexpr std::uint32_t GPU_FOOTER_MAX_ROW_GROUPS  = 8;
 inline constexpr std::uint32_t GPU_FOOTER_MAX_NAME_BYTES  = 48;
-inline constexpr std::uint32_t GPU_FOOTER_MAX_SCHEMA_RAW  = 2048;
+inline constexpr std::uint32_t GPU_FOOTER_MAX_SCHEMA_RAW  = 16384;
 inline constexpr std::uint32_t GPU_FOOTER_MAX_STAT_PREDS  = 16;
 inline constexpr std::uint32_t GPU_FOOTER_MAX_INTERVALS   = 32;
 
@@ -51,11 +53,12 @@ enum GpuFooterStatus : std::int32_t {
 };
 
 enum GpuLogicalKind : std::uint8_t {
-  GPU_LOGICAL_NONE    = 0,
-  GPU_LOGICAL_DECIMAL = 1,
-  GPU_LOGICAL_DATE    = 2,
-  GPU_LOGICAL_UTF8    = 3,
-  GPU_LOGICAL_INTEGER = 4,
+  GPU_LOGICAL_NONE      = 0,
+  GPU_LOGICAL_DECIMAL   = 1,
+  GPU_LOGICAL_DATE      = 2,
+  GPU_LOGICAL_UTF8      = 3,
+  GPU_LOGICAL_INTEGER   = 4,
+  GPU_LOGICAL_TIMESTAMP = 5,
 };
 
 /// One conjunctive predicate evaluated on row-group statistics on the GPU.
@@ -82,6 +85,8 @@ struct GpuLeafSchema {
   std::int8_t converted_type           = -1;  ///< raw ConvertedType field 6 (-1 when absent)
   std::int8_t int_bit_width            = 0;
   std::uint8_t int_is_signed           = 0;
+  std::uint8_t ts_unit                 = 0;   ///< 1=MILLIS, 2=MICROS, 3=NANOS
+  std::uint8_t ts_is_utc               = 1;
   std::int32_t decimal_scale           = 0;
   std::int32_t decimal_precision       = 0;
   std::int32_t field_id                = 0;
@@ -89,6 +94,8 @@ struct GpuLeafSchema {
 
 struct GpuChunkMeta {
   std::uint64_t file_offset              = 0;
+  std::int64_t data_page_offset          = 0;
+  std::int64_t dictionary_page_offset    = 0;
   std::uint64_t compressed_bytes         = 0;
   std::uint64_t uncompressed_bytes       = 0;
   std::uint64_t unencoded_byte_array_len = 0;
@@ -97,6 +104,7 @@ struct GpuChunkMeta {
   std::int32_t physical_type             = -1;
   std::int32_t codec                     = -1;
   std::uint32_t encodings_mask           = 0;
+  std::uint32_t data_page_encodings_mask = 0;
   std::uint8_t has_min_max               = 0;
   std::uint8_t has_null_count            = 0;
   std::int64_t min_i64                   = 0;
@@ -104,7 +112,43 @@ struct GpuChunkMeta {
   std::int64_t null_count                = 0;
 };
 
-/// Parsed footer + GPU-pruned row-group bitmask for one Parquet file (written to mapped pinned memory by 1 GPU thread).
+/// Fixed-size header copied out of each parsed footer during compact GPU->Host D2H transfer.
+struct GpuParsedFooterHeader {
+  std::int32_t status            = GPU_FOOTER_OK;
+  std::int32_t nvme_status       = 0;
+  std::uint32_t footer_byte_len  = 0;
+  std::uint32_t version          = 1;
+  std::uint64_t num_rows         = 0;
+  std::uint32_t num_leaf_cols    = 0;
+  std::uint32_t num_row_groups   = 0;
+  std::uint32_t kept_rg_mask     = 0;  ///< bit `rg` == 1 iff row group `rg` survived GPU statistics pruning
+  std::uint32_t raw_schema_len   = 0;
+  std::uint8_t root_has_logical  = 0;
+  std::uint8_t pad_[7]           = {};
+  std::uint64_t rg_rows[GPU_FOOTER_MAX_ROW_GROUPS] = {};
+  std::uint64_t rg_total_byte_size[GPU_FOOTER_MAX_ROW_GROUPS] = {};
+};
+
+/// Compact host-side parsed footer containing only active columns and row groups (avoids ~450 KB/file D2H bloat).
+struct GpuHostParsedFooter {
+  std::int32_t status            = GPU_FOOTER_OK;
+  std::int32_t nvme_status       = 0;
+  std::uint32_t footer_byte_len  = 0;
+  std::uint32_t version          = 1;
+  std::uint64_t num_rows         = 0;
+  std::uint32_t num_leaf_cols    = 0;
+  std::uint32_t num_row_groups   = 0;
+  std::uint32_t kept_rg_mask     = 0;
+  std::uint32_t raw_schema_len   = 0;
+  std::uint8_t root_has_logical  = 0;
+  std::uint64_t rg_rows[GPU_FOOTER_MAX_ROW_GROUPS] = {};
+  std::uint64_t rg_total_byte_size[GPU_FOOTER_MAX_ROW_GROUPS] = {};
+  std::vector<std::uint8_t> raw_schema;
+  std::vector<GpuLeafSchema> leaves;
+  std::vector<GpuChunkMeta> chunks;  ///< flattened `[rg * num_leaf_cols + col]`
+};
+
+/// Device-side scratch parsed footer + GPU-pruned row-group bitmask for one Parquet file (in GDDR6).
 struct GpuParsedFooter {
   std::int32_t status            = GPU_FOOTER_OK;
   std::int32_t nvme_status       = 0;
@@ -326,6 +370,28 @@ __device__ inline void parse_logical_type(Cursor& c, GpuLeafSchema& leaf)
     } else if (fid == 6 && ftype == T_STRUCT) {
       leaf.logical_kind = GPU_LOGICAL_DATE;
       c.skip_value(ftype, false);
+    } else if (fid == 8 && ftype == T_STRUCT) {
+      leaf.logical_kind = GPU_LOGICAL_TIMESTAMP;
+      leaf.ts_is_utc    = 1u;
+      leaf.ts_unit      = 2u;  // default MICROS if unit omitted
+      std::int16_t tlast = 0, tfid = 0;
+      std::uint8_t tftype = 0;
+      while (c.next_field(tlast, tfid, tftype)) {
+        if (tfid == 1 && (tftype == T_BOOL_TRUE || tftype == T_BOOL_FALSE)) {
+          leaf.ts_is_utc = (tftype == T_BOOL_TRUE) ? 1u : 0u;
+        } else if (tfid == 2 && tftype == T_STRUCT) {
+          std::int16_t ulast = 0, ufid = 0;
+          std::uint8_t uftype = 0;
+          while (c.next_field(ulast, ufid, uftype)) {
+            if (ufid == 1 && uftype == T_STRUCT) { leaf.ts_unit = 1u; }       // MILLIS
+            else if (ufid == 2 && uftype == T_STRUCT) { leaf.ts_unit = 2u; }  // MICROS
+            else if (ufid == 3 && uftype == T_STRUCT) { leaf.ts_unit = 3u; }  // NANOS
+            c.skip_value(uftype, false);
+          }
+        } else {
+          c.skip_value(tftype, false);
+        }
+      }
     } else if (fid == 10 && ftype == T_STRUCT) {
       leaf.logical_kind = GPU_LOGICAL_INTEGER;
       std::int16_t ilast = 0, ifid = 0;
@@ -385,12 +451,25 @@ __device__ inline void parse_schema_list(Cursor& c, GpuParsedFooter& out)
         children = std::int32_t(c.zigzag());
       } else if (fid == 6 && ftype == T_I32) {
         leaf.converted_type = std::int8_t(c.zigzag());
-        if (leaf.converted_type == 5 && leaf.logical_kind == GPU_LOGICAL_NONE) {
-          leaf.logical_kind = GPU_LOGICAL_DECIMAL;
-        } else if (leaf.converted_type == 6 && leaf.logical_kind == GPU_LOGICAL_NONE) {
-          leaf.logical_kind = GPU_LOGICAL_DATE;
-        } else if (leaf.converted_type == 0 && leaf.logical_kind == GPU_LOGICAL_NONE) {
-          leaf.logical_kind = GPU_LOGICAL_UTF8;
+        if (leaf.logical_kind == GPU_LOGICAL_NONE) {
+          if (leaf.converted_type == 5) {
+            leaf.logical_kind = GPU_LOGICAL_DECIMAL;
+          } else if (leaf.converted_type == 6) {
+            leaf.logical_kind = GPU_LOGICAL_DATE;
+          } else if (leaf.converted_type == 0) {
+            leaf.logical_kind = GPU_LOGICAL_UTF8;
+          } else if (leaf.converted_type == 9) {
+            leaf.logical_kind = GPU_LOGICAL_TIMESTAMP;
+            leaf.ts_unit      = 1u;
+          } else if (leaf.converted_type == 10) {
+            leaf.logical_kind = GPU_LOGICAL_TIMESTAMP;
+            leaf.ts_unit      = 2u;
+          } else if (leaf.converted_type >= 11 && leaf.converted_type <= 18) {
+            leaf.logical_kind  = GPU_LOGICAL_INTEGER;
+            leaf.int_is_signed = (leaf.converted_type >= 15) ? 1u : 0u;
+            int const idx      = (leaf.converted_type >= 15) ? (leaf.converted_type - 15) : (leaf.converted_type - 11);
+            leaf.int_bit_width = std::int8_t(8 << idx);
+          }
         }
       } else if (fid == 7 && ftype == T_I32) {
         leaf.decimal_scale = std::int32_t(c.zigzag());
@@ -525,19 +604,24 @@ __device__ inline void parse_column_meta(Cursor& c, std::int32_t schema_type, Gp
           c.skip_value(et, true);
           continue;
         }
-        std::int32_t ptype = -1, cnt = 0;
+        std::int32_t ptype = -1, penc = -1, cnt = 0;
         std::int16_t slast = 0, sfid = 0;
         std::uint8_t sftype = 0;
         while (c.next_field(slast, sfid, sftype)) {
           if (sfid == 1 && sftype == T_I32) {
             ptype = std::int32_t(c.zigzag());
+          } else if (sfid == 2 && sftype == T_I32) {
+            penc = std::int32_t(c.zigzag());
           } else if (sfid == 3 && sftype == T_I32) {
             cnt = std::int32_t(c.zigzag());
           } else {
             c.skip_value(sftype, false);
           }
         }
-        if ((ptype == 0 || ptype == 3) && cnt > 0) { meta.pages_total += std::uint32_t(cnt); }
+        if ((ptype == 0 || ptype == 3) && cnt > 0) {
+          meta.pages_total += std::uint32_t(cnt);
+          if (penc >= 0 && penc < 32) { meta.data_page_encodings_mask |= (1u << penc); }
+        }
       }
     } else if (fid == 16 && ftype == T_STRUCT) {
       std::int16_t slast = 0, sfid = 0;
@@ -554,8 +638,10 @@ __device__ inline void parse_column_meta(Cursor& c, std::int32_t schema_type, Gp
       c.skip_value(ftype, false);
     }
   }
-  bool const dict_first = dict_off > 0 && dict_off < data_off;
-  meta.file_offset      = std::uint64_t(dict_first ? dict_off : data_off);
+  bool const dict_first       = dict_off > 0 && dict_off < data_off;
+  meta.data_page_offset       = data_off;
+  meta.dictionary_page_offset = dict_off;
+  meta.file_offset            = std::uint64_t(dict_first ? dict_off : data_off);
 }
 
 __device__ inline void parse_row_groups_list(Cursor& c, GpuParsedFooter& out)
@@ -660,35 +746,37 @@ __device__ inline void prune_row_groups(GpuStatPruneSpec const& spec, GpuParsedF
 
 }  // namespace gpu_thrift_detail
 
-/// Step 1a: one warp per file (`threadIdx.x == 0` in block `f`) reads `min(file_bytes, 64 KiB)` of file `file_ids[f]`
-/// directly from its SmartSSD NVMe namespace over `QP_0` into `nvme.tail_arena + file_id * 64 KiB`.
+/// Step 1a: bounded persistent warps (`<= 192`, 24/card) stride across `0..file_count-1` and read
+/// `min(file_bytes, NVME_TAIL_SLOT_BYTES)` directly from SmartSSD NVMe over `QP_0` into `nvme.tail_arena`.
 __global__ void read_file_tails_kernel(GpuNvmeView nvme,
                                        std::uint32_t const* file_ids,
                                        std::uint32_t file_count,
                                        std::int32_t* nvme_statuses)
 {
-  std::uint32_t const idx = blockIdx.x;
-  if (idx >= file_count || threadIdx.x != 0u) { return; }
-  std::uint32_t const file_id   = file_ids[idx];
-  std::uint64_t const fbytes    = nvme.file_bytes[file_id];
-  std::uint64_t const tail_len  = fbytes < NVME_TAIL_SLOT_BYTES ? fbytes : NVME_TAIL_SLOT_BYTES;
-  std::uint64_t const tail_base = fbytes - tail_len;
-  auto const& handle            = nvme.handles[file_id];
+  if (threadIdx.x != 0u) { return; }
+  for (std::uint32_t idx = blockIdx.x; idx < file_count; idx += gridDim.x) {
+    std::uint32_t const file_id   = file_ids[idx];
+    std::uint64_t const fbytes    = nvme.file_bytes[file_id];
+    std::uint64_t const tail_len  = fbytes < NVME_TAIL_SLOT_BYTES ? fbytes : NVME_TAIL_SLOT_BYTES;
+    std::uint64_t const tail_base = fbytes - tail_len;
+    auto const& handle            = nvme.handles[file_id];
 
-  std::uint64_t cur    = 0;
-  std::int32_t status  = NVME_READ_OK;
-  while (cur < tail_len) {
-    std::uint64_t const ext_end = min(tail_len, nvme_extent_end(handle, tail_base + cur) - tail_base);
-    if (ext_end <= cur) {
-      status = NVME_READ_LBA_NOT_RESOLVED;
-      break;
+    std::uint64_t cur   = 0;
+    std::int32_t status = NVME_READ_OK;
+    while (cur < tail_len) {
+      std::uint64_t const ext_end = min(tail_len, nvme_extent_end(handle, tail_base + cur) - tail_base);
+      if (ext_end <= cur) {
+        status = NVME_READ_LBA_NOT_RESOLVED;
+        break;
+      }
+      std::uint64_t const ask = min(ext_end - cur, NVME_CMD_MAX_BYTES);
+      status = nvme_read_file_tail(nvme, blockIdx.x, file_id, tail_base + cur, cur, ask);
+      if (status != NVME_READ_OK) { break; }
+      cur += ask;
     }
-    status = nvme_read_file_tail(nvme, idx, file_id, tail_base + cur, cur, ext_end - cur);
-    if (status != NVME_READ_OK) { break; }
-    cur = ext_end;
+    __threadfence();
+    nvme_statuses[idx] = status;
   }
-  __threadfence();
-  nvme_statuses[idx] = status;
 }
 
 /// Step 1b: one GPU thread per file (`1 thread/file`) parses Thrift `FileMetaData` and prunes row groups on the GPU.
@@ -703,9 +791,7 @@ __global__ void parse_and_prune_footers_kernel(GpuNvmeView nvme,
   if (idx >= file_count) { return; }
 
   GpuParsedFooter& out = out_footers[idx];
-  // Zero-initialize in place (host mapped pinned memory).
-  auto* raw_out = reinterpret_cast<std::uint8_t*>(&out);
-  for (std::size_t b = 0; b < sizeof(GpuParsedFooter); ++b) { raw_out[b] = 0; }
+  // Caller zeroes `out_footers` via full-bandwidth `cudaMemsetAsync` before launch instead of 1-byte scalar stores.
 
   if (nvme_statuses[idx] != NVME_READ_OK) {
     out.status      = GPU_FOOTER_NVME_ERROR;
@@ -773,7 +859,78 @@ __global__ void parse_and_prune_footers_kernel(GpuNvmeView nvme,
   if (out.status == GPU_FOOTER_OK) {
     gpu_thrift_detail::prune_row_groups(prune_spec, out);
   }
-  __threadfence_system();
+}
+
+/// Step 1c: pack only active footer fields (`header + raw_schema + leaves[num_leaf_cols] + chunks[num_rgs][num_leaf_cols]`)
+/// into a compact byte buffer so PCIe D2H transfers ~1-2 MB instead of ~130-190 MB of zero padding.
+__global__ void pack_parsed_footers_kernel(GpuParsedFooter const* footers,
+                                           std::uint32_t file_count,
+                                           std::uint8_t* packed_out,
+                                           std::uint64_t packed_cap,
+                                           std::uint64_t* file_offsets,
+                                           std::uint64_t* out_total_bytes)
+{
+  auto const align8 = [](std::uint64_t v) -> std::uint64_t { return (v + 7ULL) & ~7ULL; };
+
+  // Phase 1 (thread 0): prefix-sum exact packed byte offsets for every file.
+  if (threadIdx.x == 0u) {
+    std::uint64_t cursor = 0;
+    for (std::uint32_t i = 0; i < file_count; ++i) {
+      file_offsets[i] = cursor;
+      auto const& f   = footers[i];
+      std::uint64_t sz = align8(sizeof(GpuParsedFooterHeader));
+      if (f.status == GPU_FOOTER_OK) {
+        sz += align8(f.raw_schema_len);
+        sz += align8(std::uint64_t(f.num_leaf_cols) * sizeof(GpuLeafSchema));
+        sz += align8(std::uint64_t(f.num_row_groups) * f.num_leaf_cols * sizeof(GpuChunkMeta));
+      }
+      cursor += sz;
+    }
+    *out_total_bytes = cursor;
+    __threadfence_system();
+  }
+  __syncthreads();
+
+  if (*out_total_bytes > packed_cap) { return; }
+
+  // Phase 2 (all 256 threads): copy each file's active fields into `packed_out` in parallel.
+  for (std::uint32_t i = threadIdx.x; i < file_count; i += blockDim.x) {
+    auto const& f       = footers[i];
+    std::uint8_t* dst   = packed_out + file_offsets[i];
+    GpuParsedFooterHeader hdr{};
+    hdr.status           = f.status;
+    hdr.nvme_status      = f.nvme_status;
+    hdr.footer_byte_len  = f.footer_byte_len;
+    hdr.version          = f.version;
+    hdr.num_rows         = f.num_rows;
+    hdr.num_leaf_cols    = f.num_leaf_cols;
+    hdr.num_row_groups   = f.num_row_groups;
+    hdr.kept_rg_mask     = f.kept_rg_mask;
+    hdr.raw_schema_len   = f.raw_schema_len;
+    hdr.root_has_logical = f.root_has_logical;
+    for (std::uint32_t r = 0; r < GPU_FOOTER_MAX_ROW_GROUPS; ++r) {
+      hdr.rg_rows[r]            = f.rg_rows[r];
+      hdr.rg_total_byte_size[r] = f.rg_total_byte_size[r];
+    }
+    std::memcpy(dst, &hdr, sizeof(hdr));
+    dst += align8(sizeof(hdr));
+
+    if (f.status != GPU_FOOTER_OK) { continue; }
+    if (f.raw_schema_len > 0u) { std::memcpy(dst, f.raw_schema, f.raw_schema_len); }
+    dst += align8(f.raw_schema_len);
+    if (f.num_leaf_cols > 0u) {
+      std::size_t const lb = std::size_t(f.num_leaf_cols) * sizeof(GpuLeafSchema);
+      std::memcpy(dst, f.leaves, lb);
+      dst += align8(lb);
+    }
+    for (std::uint32_t r = 0; r < f.num_row_groups; ++r) {
+      if (f.num_leaf_cols > 0u) {
+        std::size_t const cb = std::size_t(f.num_leaf_cols) * sizeof(GpuChunkMeta);
+        std::memcpy(dst, f.chunks[r], cb);
+        dst += cb;
+      }
+    }
+  }
 }
 
 #endif  // __CUDACC__

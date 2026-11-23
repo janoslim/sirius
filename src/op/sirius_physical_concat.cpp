@@ -24,6 +24,7 @@
 #include "pipeline/sirius_pipeline.hpp"
 #include "telemetry/nvtx.hpp"
 
+#include <algorithm>
 #include <rmm/resource_ref.hpp>
 
 namespace sirius {
@@ -272,6 +273,12 @@ void sirius_physical_concat::set_concat_all(bool concat_all)
 {
   std::lock_guard<std::mutex> lg(lock);
   _concat_all = concat_all;
+}
+
+void sirius_physical_concat::set_concat_batch_bytes(uint64_t concat_batch_bytes)
+{
+  std::lock_guard<std::mutex> lg(lock);
+  _concat_batch_bytes = std::max(_concat_batch_bytes, concat_batch_bytes);
 }
 
 std::size_t sirius_physical_concat::no_history_peak_memory_estimate(

@@ -510,7 +510,8 @@ std::int64_t estimated_value_bytes(sirius::logical_type const& type)
 std::vector<late_mat::defer_candidate> build_defer_candidates(
   sirius_physical_operator const& scan,
   std::vector<column_lifetime> const& lifetimes,
-  std::vector<op::sirius_physical_operator const*>* out_readers)
+  std::vector<op::sirius_physical_operator const*>* out_readers,
+  bool csd_post_join)
 {
   std::vector<late_mat::defer_candidate> candidates;
   // Slots are labelled by the order their reader is first seen, so a label is
@@ -521,14 +522,16 @@ std::vector<late_mat::defer_candidate> build_defer_candidates(
   for (auto const& life : lifetimes) {
     if (life.first_reader == nullptr) { continue; }
     if (life.scan_output_position >= scan.types.size()) { continue; }
-    // A join emits one scan row once per match, so materializing on its OUTPUT
-    // gathers a row set larger than the scan produced -- by the join's fan-out,
-    // which the per-row value model does not see. q20 rode 2 columns (40 B/row
-    // over 6 crossings, comfortably past both floors) into a hash join and cost
-    // 0.18 -> 3.33 s. A ride that ends where rows can multiply is refused until
-    // the policy can price that fan-out; ports that only ever reduce rows (an
-    // aggregate, a top-n) are unaffected, which is where q10's ride lands.
     if (multiplies_rows(*life.first_reader)) { continue; }
+    int effective_boundaries = life.port_crossings;
+    if (csd_post_join) {
+      bool const ext_has_join = life.group_ride.has_value() && life.group_ride->join_crossings > 0 &&
+                                life.group_ride->reader != nullptr && !life.group_ride->read_as_join_key &&
+                                !life.group_ride->nullified_on_ride;
+      if (life.join_crossings == 0 && !ext_has_join) { continue; }
+      int const ext_joins  = ext_has_join ? life.group_ride->join_crossings : 0;
+      effective_boundaries = std::max({life.port_crossings, life.join_crossings, ext_joins});
+    }
 
     auto slot = std::find(readers.begin(), readers.end(), life.first_reader);
     if (slot == readers.end()) {
@@ -536,10 +539,11 @@ std::vector<late_mat::defer_candidate> build_defer_candidates(
       slot = std::prev(readers.end());
       late_mat::defer_candidate fresh;
       fresh.slot       = "slot" + std::to_string(readers.size() - 1);
-      fresh.boundaries = life.port_crossings;
+      fresh.boundaries = effective_boundaries;
       candidates.push_back(std::move(fresh));
     }
     auto& candidate = candidates[static_cast<std::size_t>(slot - readers.begin())];
+    candidate.boundaries = std::max(candidate.boundaries, effective_boundaries);
     candidate.columns.push_back(
       late_mat::defer_column{static_cast<std::uint32_t>(life.scan_output_position),
                              estimated_value_bytes(scan.types[life.scan_output_position])});
@@ -573,7 +577,8 @@ std::vector<column_lifetime> analyze_column_lifetimes(sirius_physical_operator c
     bool extending = false;
     /// A join below the column's current position multiplied the rows, and no
     /// reduction has undone it. A port here gathers the fan-out.
-    bool fanned_out = false;
+    bool fanned_out   = false;
+    int joins_crossed = 0;
   };
   std::vector<live_column> live;
   live.reserve(lifetimes.size());
@@ -619,6 +624,7 @@ std::vector<column_lifetime> analyze_column_lifetimes(sirius_physical_operator c
       if (stops_here && !col.stopped) {
         life.first_reader           = node;
         life.port_crossings         = crossings;
+        life.join_crossings         = col.joins_crossed;
         life.position_at_reader     = col.position;
         life.reader_input           = from;
         life.nullified_on_ride      = col.nullified;
@@ -636,6 +642,7 @@ std::vector<column_lifetime> analyze_column_lifetimes(sirius_physical_operator c
         // The longer ride ends where something wants the values back.
         life.group_ride->reader               = node;
         life.group_ride->port_crossings       = crossings;
+        life.group_ride->join_crossings       = col.joins_crossed;
         life.group_ride->position_at_reader   = col.position;
         life.group_ride->reader_input         = from;
         life.group_ride->nullified_on_ride    = col.nullified;
@@ -654,6 +661,7 @@ std::vector<column_lifetime> analyze_column_lifetimes(sirius_physical_operator c
         if (!col.stopped) {
           life.first_reader           = node;
           life.port_crossings         = crossings;
+          life.join_crossings         = col.joins_crossed;
           life.position_at_reader     = col.position;
           life.reader_input           = from;
           life.nullified_on_ride      = col.nullified;
@@ -665,6 +673,7 @@ std::vector<column_lifetime> analyze_column_lifetimes(sirius_physical_operator c
         if (col.extending) {
           life.group_ride->reader               = node;
           life.group_ride->port_crossings       = crossings;
+          life.group_ride->join_crossings       = col.joins_crossed;
           life.group_ride->position_at_reader   = col.position;
           life.group_ride->reader_input         = from;
           life.group_ride->nullified_on_ride    = col.nullified;
@@ -675,7 +684,10 @@ std::vector<column_lifetime> analyze_column_lifetimes(sirius_physical_operator c
       }
       // For the NEXT node up. After the stop snapshots, because a port
       // materializes at its INPUT: what counts is strictly what is below it.
-      if (multiplies_rows(*node)) { col.fanned_out = true; }
+      if (multiplies_rows(*node)) {
+        col.fanned_out = true;
+        ++col.joins_crossed;
+      }
       if (reduces_rows(*node)) { col.fanned_out = false; }
       col.position = *moved.moved_to;
       still_travelling.push_back(col);
@@ -690,6 +702,7 @@ std::vector<column_lifetime> analyze_column_lifetimes(sirius_physical_operator c
     auto& life = lifetimes[col.index];
     if (col.extending) {
       life.group_ride->port_crossings       = crossings;
+      life.group_ride->join_crossings       = col.joins_crossed;
       life.group_ride->position_at_reader   = col.position;
       life.group_ride->reader_input         = from;
       life.group_ride->nullified_on_ride    = col.nullified;
@@ -698,6 +711,7 @@ std::vector<column_lifetime> analyze_column_lifetimes(sirius_physical_operator c
     }
     if (col.stopped) { continue; }  // its lifetime was recorded where it stopped
     life.port_crossings       = crossings;
+    life.join_crossings       = col.joins_crossed;
     life.position_at_reader   = col.position;
     life.reader_input         = from;
     life.nullified_on_ride    = col.nullified;
@@ -734,10 +748,11 @@ std::optional<group_key_extension> plan_group_key_extension(
     }
     if (ride.group_bys.empty()) { return std::nullopt; }
     if (i == 0) {
-      reader               = ride.reader;
-      extension.group_bys  = ride.group_bys;
-      extension.port_input = ride.reader_input;
-      extension.boundaries = ride.port_crossings;
+      reader                   = ride.reader;
+      extension.group_bys      = ride.group_bys;
+      extension.port_input     = ride.reader_input;
+      extension.boundaries     = ride.port_crossings;
+      extension.join_crossings = ride.join_crossings;
     } else if (ride.reader != reader || ride.group_bys != extension.group_bys) {
       return std::nullopt;
     }
@@ -782,7 +797,9 @@ std::optional<group_key_extension> plan_group_key_extension(
 
 }  // namespace
 
-planned_deferral plan_deferral(sirius_physical_operator& scan, late_mat::defer_policy const& policy)
+planned_deferral plan_deferral(sirius_physical_operator& scan,
+                               late_mat::defer_policy const& policy,
+                               bool csd_post_join)
 {
   // No env gate here: like the rest of the pass this only reports, and the one
   // caller that acts on it is gated. Keeping the analysis ungated is also what
@@ -813,7 +830,7 @@ planned_deferral plan_deferral(sirius_physical_operator& scan, late_mat::defer_p
   }
 
   std::vector<sirius_physical_operator const*> readers;
-  auto const candidates = build_defer_candidates(scan, weighable, &readers);
+  auto const candidates = build_defer_candidates(scan, weighable, &readers, csd_post_join);
   planned.census        = late_mat::choose_deferrals(candidates, policy);
 
   // One rowid rides, so one bundle installs. Widest wins, same rule the policy
@@ -849,6 +866,7 @@ planned_deferral plan_deferral(sirius_physical_operator& scan, late_mat::defer_p
   }
   planned.port_input         = lifetimes[planned.positions.front()].reader_input;
   planned.fanned_out_at_port = lifetimes[planned.positions.front()].fanned_out_at_reader;
+  planned.join_crossings     = lifetimes[planned.positions.front()].join_crossings;
   planned.group_extension    = plan_group_key_extension(lifetimes, planned.positions);
   // The one-half install needs EVERY column of the bundle to be count-only: a
   // single column whose values are read has a far end to restore at, and the
@@ -970,6 +988,60 @@ bool install_rider(sirius_physical_operator& scan,
   scan._deferred_output = std::move(pair.scan);
   late_mat::note_deferral_installed();
   return true;
+}
+
+void reconcile_transit_deferrals(std::vector<active_deferral_span> const& spans)
+{
+  struct transit_col {
+    std::size_t position;
+    cudf::type_id runtime_type;
+  };
+
+  for (auto const& span : spans) {
+    if (span.scan == nullptr || span.port == nullptr || span.scan->_deferred_output.empty()) {
+      continue;
+    }
+    auto const& def = span.scan->_deferred_output;
+    std::vector<transit_col> live;
+    live.reserve(def.output_positions.size());
+    for (std::size_t i = 0; i < def.output_positions.size(); ++i) {
+      live.push_back(transit_col{def.output_positions[i],
+                                 (i == 0) ? def.rowid_type : late_mat::kPlaceholderType});
+    }
+
+    auto const* from = span.scan;
+    for (auto* node = const_cast<sirius_physical_operator*>(span.scan->get_parent_op());
+         node != nullptr && node != span.port && !live.empty();
+         from = node, node = const_cast<sirius_physical_operator*>(node->get_parent_op())) {
+      // If `node` restores another scan's bundle (`node != span.port`), `span.scan`'s deferred columns
+      // are still riding as `(rowid_type, INT8...)` in the batch arriving at `node` from `from`.
+      if (!node->_port_directive.empty()) {
+        auto updated = node->_port_directive;
+        bool ok      = true;
+        for (auto const& col : live) {
+          if (col.position >= updated.expected_schema.size()) {
+            ok = false;
+            break;
+          }
+          updated.expected_schema[col.position] = cudf::data_type{col.runtime_type};
+        }
+        if (ok && updated.valid()) { node->_port_directive = std::move(updated); }
+      }
+
+      std::vector<transit_col> next_live;
+      next_live.reserve(live.size());
+      for (auto col : live) {
+        bool dummy_nullified = false;
+        auto const moved =
+          trace_through(*node, *from, col.position, dummy_nullified, /*rode_group_key=*/true);
+        if (moved.moved_to.has_value()) {
+          col.position = *moved.moved_to;
+          next_live.push_back(col);
+        }
+      }
+      live = std::move(next_live);
+    }
+  }
 }
 
 }  // namespace sirius::planner

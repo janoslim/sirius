@@ -240,6 +240,7 @@ void GpuNvmeSubsystem::discover_and_resolve_files(
   split_colon_paths(std::getenv("FLOWCSD_CSD_EXTENT_ROOT"), roots);
   if (roots.empty()) {
     roots.push_back("/home/chaemin/tpch-scratch/gsb/views/sirius/luo-tuned-int/8ssd/sf100");
+    roots.push_back("/home/chaemin/tpch-scratch/gsb/views/sirius/clickbench-luo-tuned/8ssd/1x");
   }
 
   // Step 2: walk roots once, recording both symlink view paths and canonical `/mnt/dpu-olap/lake8/d*` paths.
@@ -338,7 +339,10 @@ void GpuNvmeSubsystem::discover_and_resolve_files(
 void GpuNvmeSubsystem::map_tail_arena()
 {
   std::uint64_t const num_files  = canonical_paths_.size();
-  std::uint64_t const tail_bytes = num_files * NVME_TAIL_SLOT_BYTES;
+  // Round mapped GPU tail arena up to 64 KiB (`GPU_PIN_PAGE_BYTES`) so `snvme` DMA mapping succeeds for odd file counts.
+  std::uint64_t const raw_tail_bytes = num_files * NVME_TAIL_SLOT_BYTES;
+  std::uint64_t const tail_bytes =
+    (raw_tail_bytes + GPU_PIN_PAGE_BYTES - 1) / GPU_PIN_PAGE_BYTES * GPU_PIN_PAGE_BYTES;
   check_cuda(cudaMalloc(&tail_arena_alloc_, tail_bytes + GPU_PIN_PAGE_BYTES), "cudaMalloc footer tail arena");
   tail_arena_ = reinterpret_cast<std::uint8_t*>(
     (reinterpret_cast<std::uintptr_t>(tail_arena_alloc_) + GPU_PIN_PAGE_BYTES - 1) / GPU_PIN_PAGE_BYTES *
@@ -408,7 +412,7 @@ void GpuNvmeSubsystem::upload_gpu_tables(
   view_.tail_arena          = tail_arena_;
   view_.tail_page_iovas     = upload_vector(tail_page_iovas, "tail_page_iovas");
   view_.tail_prp_list_iovas = upload_vector(tail_prp_iovas, "tail_prp_list_iovas");
-  view_.tail_area_pages     = (std::uint64_t(canonical_paths_.size()) * NVME_TAIL_SLOT_BYTES) / NVME_PAGE_BYTES;
+  view_.tail_area_pages     = controllers_[0]->tail_dma->n_ioaddrs;
   view_.num_files           = std::uint32_t(canonical_paths_.size());
   view_.cq_poll_budget      = NVME_CQ_POLL_BUDGET;
 }

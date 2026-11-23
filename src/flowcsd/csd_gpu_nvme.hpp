@@ -44,8 +44,11 @@ namespace sirius::flowcsd::csd {
 inline constexpr std::uint64_t NVME_PAGE_BYTES       = 4096;
 inline constexpr std::uint64_t NVME_PRP_WINDOW_BYTES = 128 * 1024;  // 32 x 4 KiB pages per PRP-list window
 inline constexpr std::uint32_t NVME_PAGES_PER_WINDOW = std::uint32_t(NVME_PRP_WINDOW_BYTES / NVME_PAGE_BYTES);
-inline constexpr std::uint64_t NVME_CMD_MAX_BYTES    = 64 * 1024;   // <= 64 KiB fine-grained NVMe read size (§4.4.2)
-inline constexpr std::uint64_t NVME_TAIL_SLOT_BYTES  = 64 * 1024;   // 64 KiB tail buffer per cached file (max SF100 footer = 4,821 B)
+// Match the 128 KiB PRP-list window (32 x 4 KiB pages, verified against `fill_contiguous_bar4_prp_page`)
+// to halve NVMe SQ/CQ submissions and double DMA burst size per command.
+inline constexpr std::uint64_t NVME_CMD_MAX_BYTES    = 128 * 1024;  // <= 128 KiB NVMe read size (1 full PRP window)
+// 32 KiB tail buffer per cached file (1 NVMe command; verified >2x ClickBench 15.3 KiB and >6x TPC-H 4.8 KiB footers).
+inline constexpr std::uint64_t NVME_TAIL_SLOT_BYTES  = 32 * 1024;
 inline constexpr std::uint32_t NVME_QUEUES_PER_SLOT  = 8;           // QP_0 = 0..7, QP_1 = 8..15 (16 queues/controller)
 inline constexpr std::uint32_t NVME_TOTAL_QUEUES     = 2 * NVME_QUEUES_PER_SLOT;
 inline constexpr std::uint32_t NVME_CQ_POLL_BUDGET   = 20'000'000;

@@ -11,6 +11,7 @@
  */
 #pragma once
 
+#include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -33,11 +34,37 @@ struct csd_region_copy {
   void* dst                    = nullptr;  ///< fixed / dictionary: column data; string: int32 offsets column
   std::uint64_t dst_row        = 0;        ///< first output row of the region
   std::int64_t dst_chars_offset = 0;       ///< string: first chars byte of the region in the output column
+  std::uint32_t dst_width      = 0;        ///< cuDF element byte width (1, 2, 4, 8; 0 = same as `width`)
 };
 
 /// Fixed-width regions copy values, dictionary regions look codes up in their entries, string regions write
 /// `dst_chars_offset + end offset` into offsets[dst_row + k + 1]. @p regions is in device memory.
 void launch_csd_region_copies(csd_region_copy const* regions, std::size_t count, cudaStream_t stream);
+
+/// One plain/raw string output region (`compact_tiles_mode == 0`), supporting both `REGION_STRING` (`kind == 3`,
+/// cumulative 32-bit end offsets in `src_main` and surviving string bytes in `src_chars`) and `REGION_DICT`
+/// (`kind == 2, width == 0`, `dict_entries` 32-bit dictionary string end offsets followed by `elements` 32-bit
+/// dictionary codes in `src_main`, and dictionary string bytes in `src_chars`).
+struct csd_raw_string_region {
+  std::uint8_t const* src_main  = nullptr;
+  std::uint8_t const* src_chars = nullptr;
+  std::uint64_t chars_bytes     = 0;
+  std::uint32_t kind            = 0;
+  std::uint32_t elements        = 0;
+  std::uint32_t dict_entries    = 0;
+  std::uint64_t dst_row         = 0;
+};
+
+/// Unpack a mixed list of `REGION_STRING` and `REGION_DICT (width == 0)` raw string regions into @p d_offsets
+/// (`total_rows + 1` `int32_t` values, `d_offsets[0] == 0`) and a newly allocated contiguous `chars` buffer on @p mr,
+/// using coalesced multi-block GPU kernels and one 64-bit prefix sum (checking against 32-bit cuDF string overflow).
+[[nodiscard]] rmm::device_buffer unpack_csd_raw_string_column(csd_raw_string_region const* d_regions,
+                                                              std::size_t region_count,
+                                                              std::uint64_t total_rows,
+                                                              std::int32_t* d_offsets,
+                                                              ::cuda::stream_ref stream,
+                                                              rmm::device_async_resource_ref mr,
+                                                              rmm::device_async_resource_ref scratch_mr);
 
 constexpr std::uint64_t CSD_TILE_ROWS = 1024;  ///< rows of every compact tile except a region's last
 
@@ -55,6 +82,7 @@ struct csd_tile_region {
   void* dst                      = nullptr;  ///< fixed / dictionary: column data; string: int32 offsets column
   std::uint64_t dst_row          = 0;        ///< first output row of the region
   std::uint32_t string_column    = 0;        ///< string regions: which `csd_string_column` the tiles write to
+  std::uint32_t dst_width        = 0;        ///< cuDF element byte width (1, 2, 4, 8; 0 = same as `width`)
 };
 
 /// One tile of the split's tile list, as `locate_tiles` finds it. `src` is null if its region's tiles are malformed.
@@ -116,6 +144,7 @@ class csd_tile_decoder {
   rmm::device_uvector<csd_tile_region> regions_;
   rmm::device_uvector<csd_tile_ref> tiles_;
   rmm::device_uvector<std::uint64_t> string_tile_starts_;  ///< decoded bytes before each string tile (+ the total)
+  rmm::device_uvector<csd_string_column> string_columns_;  ///< kept alive until `finish()` so `decode_string_tiles` avoids an extra sync
   rmm::device_uvector<std::uint32_t> error_;               ///< one word: 0, or the first error code a kernel met
 };
 

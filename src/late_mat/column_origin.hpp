@@ -43,6 +43,8 @@
 // range.start + local, at the consumer's edge —
 // codegen/selection/row_id_space.hpp is where they are narrowed back.
 
+#include <cudf/io/parquet_schema.hpp>
+
 #include <rmm/device_buffer.hpp>
 
 #include <atomic>
@@ -58,6 +60,16 @@ struct pinned_entry;  // scan_manager/sirius_scan_manager.hpp
 }  // namespace sirius::scan_manager
 
 namespace sirius::late_mat {
+
+/// Metadata describing an on-SmartSSD Parquet table whose deferred payload columns are
+/// materialized after joins/aggregations via survival-bitmap Pass 2 (`BITMAP_LOAD=1`).
+struct csd_table_origin {
+  std::string table_name;
+  std::vector<std::string> file_paths;
+  std::vector<std::shared_ptr<cudf::io::parquet::FileMetaData const>> file_metadatas;
+  std::vector<std::vector<std::uint8_t>> original_schemas;
+  std::vector<std::string> column_names;  ///< scan output column names in scan output order
+};
 
 /// Env gate for late materialization: set and not "0" means on.
 ///
@@ -179,11 +191,12 @@ class pin_entry_handle {
  * consumer needs no further translation.
  */
 struct column_origin {
-  std::shared_ptr<pin_entry_handle const> handle;  ///< empty = no origin
+  std::shared_ptr<pin_entry_handle const> handle;  ///< empty = no pinned origin
+  std::shared_ptr<csd_table_origin const> csd_table;  ///< non-null for SmartSSD late-mat origin
   std::uint32_t column_pos{0};
   pin_generation_t generation{0};
 
-  [[nodiscard]] bool has_origin() const noexcept { return handle != nullptr; }
+  [[nodiscard]] bool has_origin() const noexcept { return handle != nullptr || csd_table != nullptr; }
 
   /// Generation-checked owning lease; nullptr when the origin is stale or empty.
   [[nodiscard]] std::shared_ptr<scan_manager::pinned_entry const> resolve() const

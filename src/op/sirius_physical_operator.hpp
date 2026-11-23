@@ -64,6 +64,7 @@ class sirius_meta_pipeline;
 }  // namespace pipeline
 namespace planner {
 class sirius_physical_plan_generator;
+struct active_deferral_span;
 //! The only writer of the two late-materialization halves; see `deferred_output()`.
 bool install_count_deferral(op::sirius_physical_operator& scan,
                             late_mat::deferred_scan_output output);
@@ -75,6 +76,8 @@ bool install_rider(op::sirius_physical_operator& scan,
 bool install_deferral(op::sirius_physical_operator& scan,
                       op::sirius_physical_operator& port,
                       late_mat::defer_pair pair);
+
+void reconcile_transit_deferrals(std::vector<active_deferral_span> const& spans);
 }  // namespace planner
 namespace op {
 
@@ -873,6 +876,8 @@ class sirius_physical_operator {
   //! The one deferral with no second half: see planner::install_count_deferral.
   friend bool ::sirius::planner::install_count_deferral(sirius_physical_operator&,
                                                         late_mat::deferred_scan_output);
+  friend void ::sirius::planner::reconcile_transit_deferrals(
+    std::vector<::sirius::planner::active_deferral_span> const&);
 };
 
 }  // namespace op

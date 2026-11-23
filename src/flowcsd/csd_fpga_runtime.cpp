@@ -16,6 +16,7 @@
 #include "flowcsd/csd_fpga_runtime.hpp"
 
 #include "flowcsd/csd_fsst_static_table.hpp"
+#include "flowcsd/flowcsd_stats.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -328,6 +329,9 @@ PreparedScanJobs prepare_scan_jobs(FileScanRequest const& request, std::uint32_t
         if (chunk.predicate == chunk.intervals.empty()) {
           fail("predicate chunks need intervals, projected chunks none: " + request.path);
         }
+        if (chunk.force_raw_chunk && !chunk.predicate) {
+          set_bits(beat, 144, 2, 0u);  // per-chunk Raw Mode override for > 128 B string columns
+        }
         set_bits(beat, 98, 32, chunk.bytes);
         set_bits(beat, 130, 2, std::uint32_t(chunk.type));
         set_bits(beat, 132, 1, chunk.snappy ? 1 : 0);
@@ -633,6 +637,30 @@ std::unique_ptr<FileScanResult> Runtime::scan(FileScanRequest const& request)
   result->timing_.ssd_to_fpga_ns  = t1 - t0;
   result->timing_.fpga_kernel_ns  = t2 - t1;
   result->timing_.fpga_to_host_ns = t3 - t2;
+
+  // Record 6-stage durations and exact 4-flow CSD DRAM & PCIe bytes for host XRT modes (`ki1` / `ki2`).
+  std::uint64_t chunk_read_bytes = 0;
+  for (auto const& rg : request.row_groups) {
+    for (auto const& ch : rg.chunks) {
+      chunk_read_bytes += ch.bitmap_mode != 0 ? round_up((ch.rows + 7) / 8, BEAT_BYTES) : ch.bytes;
+    }
+  }
+  std::uint64_t const job_bytes = job_words.size() * sizeof(Beat);
+  std::uint64_t const bm_bytes  = prepared.total_input_bytes - prepared.extents_bytes;
+  auto const& st                = result->stats_;
+  std::uint64_t const drain_dram_bytes =
+    (st.main_data_beats + st.index_records + 2ULL + st.chars_data_beats + 2ULL) * BEAT_BYTES;
+
+  add_espresso_stage_ns(espresso_stage::nvme_read, result->timing_.ssd_to_fpga_ns);
+  add_espresso_stage_ns(espresso_stage::csd_decode_filter, result->timing_.fpga_kernel_ns);
+  add_espresso_stage_ns(espresso_stage::pcie_transfer, result->timing_.fpga_to_host_ns);
+  add_espresso_flow_bytes(espresso_flow::nvme_to_csd_dram, prepared.extents_bytes);
+  add_espresso_flow_bytes(espresso_flow::host_or_gpu_to_csd_dram, job_bytes + bm_bytes);
+  add_espresso_flow_bytes(espresso_flow::csd_dram_read_by_fpga, chunk_read_bytes + job_bytes);
+  add_espresso_flow_bytes(espresso_flow::fpga_to_csd_dram, drain_dram_bytes);
+  add_espresso_flow_bytes(espresso_flow::pcie_to_gpu, result->timing_.output_bytes + 2ULL * SUMMARY_BYTES);
+  add_espresso_count(espresso_count::fpga_engine_cycles, st.engine_cycles);
+  add_espresso_count(espresso_count::fpga_batches, 1);
   return result;
 }
 

@@ -266,7 +266,13 @@ std::unique_ptr<op::operator_data> run_one_operator(
   try {
     materialized                = materialize_deferred_input(op, operator_input_data, stream);
     auto const& effective_input = materialized ? *materialized : operator_input_data;
-    operator_output_data        = op.execute(effective_input, stream);
+    if (op.type != op::SiriusPhysicalOperatorType::GPU_SCAN) {
+      flowcsd::espresso_stage_scope const sql_scope{flowcsd::espresso_stage::sql_compute};
+      operator_output_data = op.execute(effective_input, stream);
+      stream.sync();
+    } else {
+      operator_output_data = op.execute(effective_input, stream);
+    }
   } catch (const std::exception& ex) {
     // Both the original input and any restored deferred input are still alive here. Quiesce the
     // stream before rethrowing lets their owners unwind only after their last GPU reader finishes.

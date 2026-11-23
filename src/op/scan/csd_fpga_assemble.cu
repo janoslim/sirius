@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -40,17 +41,17 @@ constexpr unsigned BLOCKS_PER_REGION = 64;
 constexpr std::size_t MAX_REGIONS_PER_LAUNCH = 65535;  // gridDim.y limit
 constexpr std::uint32_t KIND_FIXED = 1, KIND_DICT = 2, KIND_STRING = 3;
 
-template <typename T>
-__device__ void copy_values(T const* src, T* dst, std::uint64_t count, std::uint64_t first, std::uint64_t step)
+__device__ inline void store_narrow(void* dst, std::uint32_t dst_w, std::uint64_t row, std::uint64_t value)
 {
-  for (std::uint64_t k = first; k < count; k += step) { dst[k] = src[k]; }
-}
-
-template <typename T>
-__device__ void gather_values(T const* entries, std::uint32_t const* codes, T* dst, std::uint64_t count,
-                              std::uint64_t first, std::uint64_t step)
-{
-  for (std::uint64_t k = first; k < count; k += step) { dst[k] = entries[codes[k]]; }
+  if (dst_w == 8u) {
+    static_cast<std::uint64_t*>(dst)[row] = value;
+  } else if (dst_w == 2u) {
+    static_cast<std::uint16_t*>(dst)[row] = std::uint16_t(value);
+  } else if (dst_w == 1u) {
+    static_cast<std::uint8_t*>(dst)[row] = std::uint8_t(value);
+  } else {
+    static_cast<std::uint32_t*>(dst)[row] = std::uint32_t(value);
+  }
 }
 
 __global__ void region_copy_kernel(csd_region_copy const* regions)
@@ -58,28 +59,107 @@ __global__ void region_copy_kernel(csd_region_copy const* regions)
   csd_region_copy const r   = regions[blockIdx.y];
   std::uint64_t const first = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   std::uint64_t const step  = std::uint64_t(gridDim.x) * blockDim.x;
+  std::uint32_t const dst_w = r.dst_width != 0u ? r.dst_width : r.width;
   if (r.kind == KIND_FIXED) {
     if (r.width == 8) {
-      copy_values(reinterpret_cast<std::uint64_t const*>(r.src_main),
-                  static_cast<std::uint64_t*>(r.dst) + r.dst_row, r.elements, first, step);
+      auto const* src = reinterpret_cast<std::uint64_t const*>(r.src_main);
+      for (std::uint64_t k = first; k < r.elements; k += step) { store_narrow(r.dst, dst_w, r.dst_row + k, src[k]); }
     } else {
-      copy_values(reinterpret_cast<std::uint32_t const*>(r.src_main),
-                  static_cast<std::uint32_t*>(r.dst) + r.dst_row, r.elements, first, step);
+      auto const* src = reinterpret_cast<std::uint32_t const*>(r.src_main);
+      for (std::uint64_t k = first; k < r.elements; k += step) { store_narrow(r.dst, dst_w, r.dst_row + k, src[k]); }
     }
   } else if (r.kind == KIND_DICT) {
     auto const* codes = reinterpret_cast<std::uint32_t const*>(r.src_main + r.dict_entries * r.width);
     if (r.width == 8) {
-      gather_values(reinterpret_cast<std::uint64_t const*>(r.src_main), codes,
-                    static_cast<std::uint64_t*>(r.dst) + r.dst_row, r.elements, first, step);
+      auto const* entries = reinterpret_cast<std::uint64_t const*>(r.src_main);
+      for (std::uint64_t k = first; k < r.elements; k += step) {
+        store_narrow(r.dst, dst_w, r.dst_row + k, entries[codes[k]]);
+      }
     } else {
-      gather_values(reinterpret_cast<std::uint32_t const*>(r.src_main), codes,
-                    static_cast<std::uint32_t*>(r.dst) + r.dst_row, r.elements, first, step);
+      auto const* entries = reinterpret_cast<std::uint32_t const*>(r.src_main);
+      for (std::uint64_t k = first; k < r.elements; k += step) {
+        store_narrow(r.dst, dst_w, r.dst_row + k, entries[codes[k]]);
+      }
     }
   } else if (r.kind == KIND_STRING) {
     auto const* ends = reinterpret_cast<std::uint32_t const*>(r.src_main);
     auto* offsets    = static_cast<std::int32_t*>(r.dst) + r.dst_row + 1;
     for (std::uint64_t k = first; k < r.elements; k += step) {
       offsets[k] = static_cast<std::int32_t>(r.dst_chars_offset + std::int64_t(ends[k]));
+    }
+  }
+}
+
+/// Write per-row byte lengths of each raw string region (`REGION_STRING` or `REGION_DICT` with `width == 0`) into
+/// `row_lengths[1 + dst_row + k]` prior to a single split-wide inclusive prefix sum.
+__global__ void raw_string_lengths_kernel(csd_raw_string_region const* regions,
+                                          std::uint64_t* row_lengths,
+                                          std::uint32_t* error)
+{
+  csd_raw_string_region const r = regions[blockIdx.y];
+  if (r.elements == 0u) { return; }
+  std::uint64_t const first = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  std::uint64_t const step  = std::uint64_t(gridDim.x) * blockDim.x;
+  if (r.kind == KIND_STRING) {
+    auto const* ends = reinterpret_cast<std::uint32_t const*>(r.src_main);
+    for (std::uint64_t k = first; k < r.elements; k += step) {
+      std::uint32_t const cur  = ends[k];
+      std::uint32_t const prev = k == 0ULL ? 0u : ends[k - 1ULL];
+      row_lengths[1ULL + r.dst_row + k] = std::uint64_t(cur - prev);
+    }
+  } else if (r.kind == KIND_DICT) {
+    auto const* dict_ends = reinterpret_cast<std::uint32_t const*>(r.src_main);
+    auto const* codes     = dict_ends + r.dict_entries;
+    for (std::uint64_t k = first; k < r.elements; k += step) {
+      std::uint32_t const c = codes[k];
+      if (c >= r.dict_entries) {
+        atomicCAS(error, 0u, 3u);
+        row_lengths[1ULL + r.dst_row + k] = 0ULL;
+      } else {
+        std::uint32_t const begin         = c == 0u ? 0u : dict_ends[c - 1u];
+        row_lengths[1ULL + r.dst_row + k] = std::uint64_t(dict_ends[c] - begin);
+      }
+    }
+  }
+}
+
+/// Narrow verified 64-bit cumulative offsets (`< INT32_MAX`) into cuDF's 32-bit `offsets` array.
+__global__ void narrow_offsets_u64_to_i32_kernel(std::uint64_t const* in_u64,
+                                                 std::int32_t* out_i32,
+                                                 std::uint64_t count)
+{
+  std::uint64_t const idx = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < count) { out_i32[idx] = static_cast<std::int32_t>(in_u64[idx]); }
+}
+
+/// Copy surviving string bytes (`REGION_STRING` contiguous stream or `REGION_DICT` dictionary lookup) into `out_chars`
+/// using all `BLOCKS_PER_REGION * THREADS_PER_BLOCK` GPU threads per region.
+__global__ void raw_string_gather_chars_kernel(csd_raw_string_region const* regions,
+                                               std::int32_t const* offsets,
+                                               std::uint8_t* out_chars)
+{
+  csd_raw_string_region const r = regions[blockIdx.y];
+  if (r.elements == 0u) { return; }
+  std::uint64_t const first = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  std::uint64_t const step  = std::uint64_t(gridDim.x) * blockDim.x;
+  if (r.kind == KIND_STRING) {
+    if (r.src_chars == nullptr || r.chars_bytes == 0ULL) { return; }
+    std::uint8_t* dst       = out_chars + static_cast<std::uint32_t>(offsets[r.dst_row]);
+    std::uint8_t const* src = r.src_chars;
+    for (std::uint64_t b = first; b < r.chars_bytes; b += step) { dst[b] = __ldcg(src + b); }
+  } else if (r.kind == KIND_DICT) {
+    if (r.src_chars == nullptr) { return; }
+    auto const* dict_ends = reinterpret_cast<std::uint32_t const*>(r.src_main);
+    auto const* codes     = dict_ends + r.dict_entries;
+    for (std::uint64_t k = first; k < r.elements; k += step) {
+      std::uint32_t const c = codes[k];
+      if (c >= r.dict_entries) { continue; }
+      std::uint32_t const src_off = c == 0u ? 0u : dict_ends[c - 1u];
+      std::uint32_t const dst_off = static_cast<std::uint32_t>(offsets[r.dst_row + k]);
+      std::uint32_t const len     = static_cast<std::uint32_t>(offsets[r.dst_row + k + 1ULL]) - dst_off;
+      std::uint8_t const* src     = r.src_chars + src_off;
+      std::uint8_t* dst           = out_chars + dst_off;
+      for (std::uint32_t b = 0u; b < len; ++b) { dst[b] = __ldcg(src + b); }
     }
   }
 }
@@ -138,11 +218,8 @@ __device__ std::uint64_t load_base(std::uint32_t const* words, bool wide)
 
 __device__ void store_value(csd_tile_region const& region, std::uint64_t row, std::uint64_t value)
 {
-  if (region.width == 8) {
-    static_cast<std::uint64_t*>(region.dst)[row] = value;
-  } else {
-    static_cast<std::uint32_t*>(region.dst)[row] = std::uint32_t(value);
-  }
+  std::uint32_t const dst_w = region.dst_width != 0u ? region.dst_width : region.width;
+  store_narrow(region.dst, dst_w, row, value);
 }
 
 /// Inclusive prefix sums of the 1,024 values of a tile in shared memory (Hillis-Steele; needs TILE_THREADS threads).
@@ -731,6 +808,69 @@ void launch_csd_region_copies(csd_region_copy const* regions, std::size_t count,
   }
 }
 
+rmm::device_buffer unpack_csd_raw_string_column(csd_raw_string_region const* d_regions,
+                                                std::size_t region_count,
+                                                std::uint64_t total_rows,
+                                                std::int32_t* d_offsets,
+                                                ::cuda::stream_ref stream,
+                                                rmm::device_async_resource_ref mr,
+                                                rmm::device_async_resource_ref scratch_mr)
+{
+  check_cuda_call(cudaMemsetAsync(d_offsets, 0, sizeof(std::int32_t), stream.get()), "raw string offsets[0]");
+  if (total_rows == 0 || region_count == 0) { return rmm::device_buffer(0, stream, mr); }
+
+  rmm::device_uvector<std::uint64_t> d_off64(total_rows + 1ULL, stream, scratch_mr);
+  rmm::device_uvector<std::uint32_t> d_err(1, stream, scratch_mr);
+  check_cuda_call(cudaMemsetAsync(d_off64.data(), 0, sizeof(std::uint64_t), stream.get()), "raw string off64[0]");
+  check_cuda_call(cudaMemsetAsync(d_err.data(), 0, sizeof(std::uint32_t), stream.get()), "raw string err");
+
+  for (std::size_t done = 0; done < region_count; done += MAX_REGIONS_PER_LAUNCH) {
+    auto const batch = std::min(region_count - done, MAX_REGIONS_PER_LAUNCH);
+    dim3 const grid(BLOCKS_PER_REGION, static_cast<unsigned>(batch));
+    raw_string_lengths_kernel<<<grid, THREADS_PER_BLOCK, 0, stream.get()>>>(
+      d_regions + done, d_off64.data(), d_err.data());
+    check_launch("raw_string_lengths_kernel");
+  }
+
+  thrust::inclusive_scan(rmm::exec_policy_nosync(stream, scratch_mr), d_off64.begin(), d_off64.end(), d_off64.begin());
+
+  std::uint64_t total_chars = 0;
+  std::uint32_t err         = 0;
+  check_cuda_call(cudaMemcpyAsync(&total_chars, d_off64.data() + total_rows, sizeof(total_chars),
+                                  cudaMemcpyDeviceToHost, stream.get()),
+                  "raw string total_chars copy");
+  check_cuda_call(cudaMemcpyAsync(&err, d_err.data(), sizeof(err), cudaMemcpyDeviceToHost, stream.get()),
+                  "raw string error copy");
+  stream.sync();
+  if (err != 0) {
+    throw std::runtime_error("[csd_fpga] dictionary code out of range in raw string region");
+  }
+  if (total_chars >= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+    throw std::runtime_error("[csd_fpga] raw string column exceeds 32-bit cuDF string offsets (" +
+                             std::to_string(total_chars) + " B)");
+  }
+
+  std::uint64_t const off_count = total_rows + 1ULL;
+  unsigned const narrow_blocks  = static_cast<unsigned>((off_count + THREADS_PER_BLOCK - 1ULL) / THREADS_PER_BLOCK);
+  narrow_offsets_u64_to_i32_kernel<<<narrow_blocks, THREADS_PER_BLOCK, 0, stream.get()>>>(
+    d_off64.data(), d_offsets, off_count);
+  check_launch("narrow_offsets_u64_to_i32_kernel");
+
+  rmm::device_buffer chars_buf(total_chars, stream, mr);
+  if (total_chars > 0ULL) {
+    auto* dst_chars = static_cast<std::uint8_t*>(chars_buf.data());
+    for (std::size_t done = 0; done < region_count; done += MAX_REGIONS_PER_LAUNCH) {
+      auto const batch = std::min(region_count - done, MAX_REGIONS_PER_LAUNCH);
+      dim3 const grid(BLOCKS_PER_REGION, static_cast<unsigned>(batch));
+      raw_string_gather_chars_kernel<<<grid, THREADS_PER_BLOCK, 0, stream.get()>>>(
+        d_regions + done, d_offsets, dst_chars);
+      check_launch("raw_string_gather_chars_kernel");
+    }
+  }
+  stream.sync();
+  return chars_buf;
+}
+
 void csd_tile_decoder::initialize()
 {
   if (g_symbol_bytes == nullptr) {
@@ -778,6 +918,7 @@ csd_tile_decoder::csd_tile_decoder(csd_tile_region const* regions,
     regions_(region_count, stream, mr),
     tiles_(value_tiles + string_tiles, stream, mr),
     string_tile_starts_(string_tiles + 1, stream, mr),
+    string_columns_(0, stream, mr),
     error_(1, stream, mr)
 {
   check_cuda_call(cudaMemcpyAsync(regions_.data(), regions, region_count * sizeof(csd_tile_region),
@@ -802,6 +943,7 @@ csd_tile_decoder::csd_tile_decoder(rmm::device_uvector<csd_tile_region>&& device
     regions_(std::move(device_regions)),
     tiles_(value_tiles + string_tiles, stream, mr),
     string_tile_starts_(string_tiles + 1, stream, mr),
+    string_columns_(0, stream, mr),
     error_(1, stream, mr)
 {
   check_cuda_call(cudaMemsetAsync(error_.data(), 0, sizeof(std::uint32_t), stream_.get()), "tile error word");
@@ -872,23 +1014,22 @@ void csd_tile_decoder::decode_string_tiles(csd_string_column const* columns, std
   if (g_symbol_bytes == nullptr || g_v5_symbol_bytes == nullptr) {
     throw std::runtime_error("[csd_fpga] csd_tile_decoder::initialize has not run");
   }
-  rmm::device_uvector<csd_string_column> device_columns(column_count, stream_, mr_);
-  check_cuda_call(cudaMemcpyAsync(device_columns.data(), columns, column_count * sizeof(csd_string_column),
+  // Keep `string_columns_` owned by the decoder so `finish()` performs the single final stream sync.
+  string_columns_.resize(column_count, stream_);
+  check_cuda_call(cudaMemcpyAsync(string_columns_.data(), columns, column_count * sizeof(csd_string_column),
                                   cudaMemcpyHostToDevice, stream_.get()),
                   "string column descriptors copy");
   if (v5_tiles_) {
     decode_string_tiles_v5_kernel<<<static_cast<unsigned>(string_tiles_), TILE_THREADS, 0, stream_.get()>>>(
-      tiles_.data() + value_tiles_, regions_.data(), string_tile_starts_.data(), device_columns.data(),
+      tiles_.data() + value_tiles_, regions_.data(), string_tile_starts_.data(), string_columns_.data(),
       g_v5_symbol_bytes, g_v5_symbol_lengths, error_.data());
     check_launch("decode_string_tiles_v5_kernel");
-    stream_.sync();
     return;
   }
   decode_string_tiles_kernel<<<static_cast<unsigned>(string_tiles_), TILE_THREADS, 0, stream_.get()>>>(
-    tiles_.data() + value_tiles_, regions_.data(), string_tile_starts_.data(), device_columns.data(), g_symbol_bytes,
+    tiles_.data() + value_tiles_, regions_.data(), string_tile_starts_.data(), string_columns_.data(), g_symbol_bytes,
     g_symbol_lengths, error_.data());
   check_launch("decode_string_tiles_kernel");
-  stream_.sync();  // `device_columns` and the caller's host descriptors must outlive the kernel
 }
 
 void csd_tile_decoder::finish()

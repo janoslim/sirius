@@ -25,6 +25,7 @@
 #include <op/scan/duckdb_native_gpu_ingestible.hpp>
 #include <op/scan/gpu_ingestible.hpp>
 #include <op/scan/parquet_gpu_ingestible.hpp>
+#include <op/scan/parquet_materialize.hpp>
 #include <op/scan/sirius_gpu_scan_operator.hpp>
 #include <op/scan/sirius_gpu_scan_operator_data.hpp>
 #include <op/sirius_physical_operator.hpp>
@@ -579,12 +580,10 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
       output_table = materialized_table.table.release(stream, mem_space->get_default_allocator());
     }
 
-    // Late materialization, producing half. Installed only where a served batch is
-    // one pinned chunk's whole row span, so a batch arriving here without an
-    // origin means the install-time conditions and the serve-time stamping have
-    // drifted apart — and emitting values for one batch and rowids for the next
-    // hands downstream two different schemas.
-    if (wants_survivors) {
+    // Late materialization, producing half. On the SmartSSD CSD path (`csd_fpga_enabled()`),
+    // `materialize_csd_fpga` already extracted the 64-bit `(card_idx, file_idx, rg_idx, row_in_rg)`
+    // rowid directly from each row group's hardware `REGION_BITVECTOR` and spliced the placeholders.
+    if (wants_survivors && !csd_fpga_enabled()) {
       if (!scan_input->origin) {
         throw std::runtime_error(
           "[sirius_gpu_scan_operator::execute] a deferral is installed but this split carries no "
@@ -660,6 +659,10 @@ std::size_t sirius_gpu_scan_operator::no_history_peak_memory_estimate(
     }
     return std::max(stats.bytes, stats.working_set_bytes);
   }
+
+  // SmartSSD CSD scans decode and filter inside SmartSSD DRAM and stage into pre-allocated GPU BAR1;
+  // the GPU memory pool only holds the surviving output table (`stats.bytes`, no 8x cuDF carrier expansion).
+  if (csd_fpga_enabled()) { return stats.bytes; }
 
   // Fresh reads expand projected bytes by the maximum carrier factor. The working set may also
   // contain decoded filter-only columns, so add only the bytes beyond the projected input.

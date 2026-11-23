@@ -110,6 +110,81 @@ enum class event_counter : std::uint8_t {
   count
 };
 
+/// 6-stage query breakdown categories for Espresso §5.2–§5.5 (`stages_ms` in `stats.jsonl`).
+enum class espresso_stage : std::uint8_t {
+  metadata,           ///< ① Metadata/footer read, Thrift parse, and row-group pruning
+  nvme_read,          ///< ② NVMe read into CSD DRAM (KI1–3) or GPU memory (Sirius/Tutti)
+  csd_decode_filter,  ///< ③ In-CSD FPGA decode/filter/transcode (or GPU Parquet decode when CSD off)
+  pcie_transfer,      ///< ④ CSD -> Host/GPU PCIe transfer (XDMA C2H in KI3; XRT + H2D in KI1/2)
+  gpu_unpack,         ///< ⑤ GPU compact-tile / region unpack + post-join bitmap build & gather
+  sql_compute,        ///< ⑥ Downstream GPU SQL operators (join, aggregate, sort, partition)
+  count
+};
+
+/// 4-flow CSD DRAM & PCIe byte counters + late-materialization byte counters (`flows_bytes` in `stats.jsonl`).
+enum class espresso_flow : std::uint8_t {
+  nvme_to_csd_dram,       ///< Flow 1: NVMe -> CSD DRAM (aligned chunk extents)
+  host_or_gpu_to_csd_dram,///< Job descriptors + inline external bitmaps written to CSD DRAM
+  csd_dram_read_by_fpga,  ///< Flow 2: CSD DRAM -> FPGA engine_feeder (chunks + jobs + bitmaps)
+  fpga_to_csd_dram,       ///< Flow 3: FPGA engine_drain -> CSD DRAM (dram_output_bytes + summaries)
+  pcie_to_gpu,            ///< Flow 4: CSD -> Host/GPU PCIe payload (XDMA C2H or XRT + H2D, or GDS read)
+  gpu_materialized,       ///< Final GPU cuDF column buffer bytes produced by scan (+ 2nd-pass late-mat)
+  late_mat_pass2_nvme,    ///< Subset of Flow 1 due to post-join 2nd-pass payload materialization
+  late_mat_pass2_pcie,    ///< Subset of Flow 4 due to post-join 2nd-pass payload materialization
+  count
+};
+
+/// Espresso hardware & late-materialization event counters (`espresso.counts` in `stats.jsonl`).
+enum class espresso_count : std::uint8_t {
+  fpga_engine_cycles,   ///< Summed hardware `engine_cycles` across all executed FPGA batches/files
+  fpga_batches,         ///< Number of slot batches (KI3) or file scans (KI1/2) executed on FPGAs
+  late_mat_deferrals,   ///< Number of scan deferrals (primary + riders) installed in this query
+  late_mat_pass2_calls, ///< Number of port materializations executed
+  late_mat_pass2_rgs,   ///< Non-empty row groups scanned in 2nd-pass `BITMAP_LOAD` materializations
+  late_mat_pass2_rows,  ///< Unique surviving rows fetched in 2nd-pass `BITMAP_LOAD` materializations
+  count
+};
+
+/// Add nanoseconds to one of the 6 Espresso stage accumulators (busy sum across threads/cards; no-op outside query).
+void add_espresso_stage_ns(espresso_stage stage, std::uint64_t ns) noexcept;
+
+/// Record a wall-clock `[begin, end]` interval for an Espresso stage (priority-swept in `end_query` without multi-thread overcount).
+void record_espresso_stage_window(espresso_stage stage,
+                                  std::chrono::steady_clock::time_point begin,
+                                  std::chrono::steady_clock::time_point end) noexcept;
+
+/// Add bytes to an Espresso 4-flow counter (no-op outside query).
+void add_espresso_flow_bytes(espresso_flow flow, std::uint64_t bytes) noexcept;
+
+/// Add events/cycles to an Espresso counter (no-op outside query).
+void add_espresso_count(espresso_count counter, std::uint64_t delta) noexcept;
+
+/// Scoped wall-clock accumulator for an Espresso stage.
+class espresso_stage_scope {
+ public:
+  explicit espresso_stage_scope(espresso_stage stage) noexcept;
+  ~espresso_stage_scope();
+  espresso_stage_scope(espresso_stage_scope const&)            = delete;
+  espresso_stage_scope& operator=(espresso_stage_scope const&) = delete;
+
+ private:
+  espresso_stage _stage;
+  std::chrono::steady_clock::time_point _start;
+};
+
+/// Scoped `getrusage(RUSAGE_THREAD)` accumulator charging calling-thread user+sys CPU time to the scan phase.
+class espresso_scan_cpu_scope {
+ public:
+  espresso_scan_cpu_scope() noexcept;
+  ~espresso_scan_cpu_scope();
+  espresso_scan_cpu_scope(espresso_scan_cpu_scope const&)            = delete;
+  espresso_scan_cpu_scope& operator=(espresso_scan_cpu_scope const&) = delete;
+
+ private:
+  std::uint64_t _start_user_us{0};
+  std::uint64_t _start_sys_us{0};
+};
+
 /// Add to a byte counter of the running query (no-op outside a query).
 void add_bytes(byte_counter counter, std::uint64_t bytes) noexcept;
 

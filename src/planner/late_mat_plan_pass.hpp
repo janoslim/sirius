@@ -78,6 +78,7 @@ struct group_key_ride {
   std::size_t position_at_reader                   = 0;
   op::sirius_physical_operator const* reader_input = nullptr;
   int port_crossings                               = 0;
+  int join_crossings                               = 0;
   bool nullified_on_ride                           = false;
   /// Something past the aggregates compares this column as a join key — the
   /// extension is void (the conservative stop still stands).
@@ -127,6 +128,7 @@ struct column_lifetime {
   /// pipeline sink; a filter or a projection in the same pipeline hands its
   /// columns on without materializing them and costs nothing to ride past.
   int port_crossings = 0;
+  int join_crossings = 0;
   /// The column's position in `first_reader`'s input, which is where a
   /// materialization would have to put it back. NOT the scan position: a join
   /// on the ride widens the table and reorders it.
@@ -216,7 +218,8 @@ struct column_lifetime {
 [[nodiscard]] std::vector<late_mat::defer_candidate> build_defer_candidates(
   op::sirius_physical_operator const& scan,
   std::vector<column_lifetime> const& lifetimes,
-  std::vector<op::sirius_physical_operator const*>* readers = nullptr);
+  std::vector<op::sirius_physical_operator const*>* readers = nullptr,
+  bool csd_post_join                                        = false);
 
 /// Lifetimes of every output column of @p scan, in scan output order.
 ///
@@ -245,6 +248,7 @@ struct group_key_extension {
   std::vector<std::size_t> port_positions;
   op::sirius_physical_operator const* port_input = nullptr;
   int boundaries                                 = 0;
+  int join_crossings                             = 0;
   /// See column_lifetime::fanned_out_at_reader, for the extension's own port.
   bool fanned_out_at_port = false;
   /// Scan output positions that ride REAL (are not in the bundle) and are group
@@ -280,6 +284,7 @@ struct planned_deferral {
   bool fanned_out_at_port      = false;
   std::int64_t net_value_bytes = 0;
   int boundaries               = 0;
+  int join_crossings           = 0;
   /// Every candidate weighed, in the order the walk found them.
   std::vector<late_mat::defer_outcome> census;
   /// Columns excluded before the weighing because an outer join on their ride
@@ -312,7 +317,8 @@ struct planned_deferral {
 /// and WHERE they land, and the caller — which is the only code that knows
 /// whether this scan's rows are addressable at all — completes the pair.
 [[nodiscard]] planned_deferral plan_deferral(op::sirius_physical_operator& scan,
-                                             late_mat::defer_policy const& policy = {});
+                                             late_mat::defer_policy const& policy = {},
+                                             bool csd_post_join                   = false);
 
 /// Rewrite each @p sites cast below @p port into the bare reference it is
 /// equivalent to (the reference specialization restores narrow carriers too,
@@ -355,5 +361,16 @@ bool install_rider(op::sirius_physical_operator& scan,
 bool install_deferral(op::sirius_physical_operator& scan,
                       op::sirius_physical_operator& port,
                       late_mat::defer_pair pair);
+
+/// One installed `(scan -> port)` deferral span across the physical operator DAG.
+struct active_deferral_span {
+  op::sirius_physical_operator const* scan = nullptr;
+  op::sirius_physical_operator* port       = nullptr;
+};
+
+/// Reconcile `expected_schema` on intermediate consumer ports when multiple scans install deferrals
+/// at different operators along a shared pipeline spine (e.g., TPC-H Q10 where `lineitem` restores at
+/// `PROJECTION` below `HASH_GROUP_BY` while `customer` rides through that `PROJECTION` to `RESULT_COLLECTOR`).
+void reconcile_transit_deferrals(std::vector<active_deferral_span> const& spans);
 
 }  // namespace sirius::planner

@@ -44,6 +44,11 @@
 #include <unordered_map>
 #include <vector>
 
+namespace sirius::late_mat {
+struct deferred_scan_output;
+struct csd_table_origin;
+}  // namespace sirius::late_mat
+
 namespace sirius::op::scan {
 
 /// One file's contribution to a split: where to read it from, its parsed
@@ -59,6 +64,8 @@ struct parquet_source {
   std::span<uint8_t const> original_schema{};
   /// Explicit file path for routes where no host `sirius_datasource` is opened (Key Idea 3 GPU footer path).
   std::string file_path{};
+  /// Canonical ordinal of this file in the scan's table file list (`0 .. F-1`) for 64-bit `rowid` generation.
+  std::uint32_t file_table_index = 0;
 };
 
 /// Column-chunk byte ranges a read fetches for @p row_group_indices, honoring
@@ -191,6 +198,10 @@ void require_same_parquet_schema(std::span<parquet_source const> sources);
 /// $FLOWCSD_CSD_KI3_HOST_FOOTER != 1).
 [[nodiscard]] bool csd_ki3_gpu_footer_enabled() noexcept;
 
+/// True when Post-Join Survival-Bitmap CSD Late Materialization is enabled ($FLOWCSD_CSD_LATE_MAT=1 and
+/// $FLOWCSD_CSD_FPGA=1).
+[[nodiscard]] bool csd_late_mat_enabled() noexcept;
+
 /// Result of Key Idea 3 GPU parallel footer reading, Thrift parsing, and row-group statistics pruning for one file.
 struct csd_ki3_planned_file {
   std::shared_ptr<cudf::io::parquet::FileMetaData const> file_metadata;
@@ -230,6 +241,19 @@ void csd_fpga_open();
 [[nodiscard]] std::unique_ptr<cudf::table> materialize_csd_fpga(
   std::span<parquet_source const> sources,
   std::vector<std::string> const& target_column_names,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr,
+  late_mat::deferred_scan_output const* deferred     = nullptr,
+  std::unique_ptr<cudf::column>* out_unfiltered_rowid = nullptr);
+
+/// Post-join SmartSSD Pass 2 (`main.tex` §4.4.2): sort & deduplicate surviving 64-bit `rowid`s on the GPU, build
+/// `64 B`-aligned `<= 128 KiB` row-group survival bitmaps (skipping `0`-survivor row groups), scan only the deferred
+/// payload columns on SmartSSD with `BITMAP_LOAD = 1` into compact tiles, and `cudf::gather` by `restore_rank`.
+[[nodiscard]] std::vector<std::unique_ptr<cudf::column>> materialize_csd_late_mat_bundle(
+  late_mat::csd_table_origin const& origin,
+  std::span<std::uint32_t const> col_positions,
+  std::span<cudf::data_type const> restored_types,
+  cudf::column_view const& rowids,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
 
