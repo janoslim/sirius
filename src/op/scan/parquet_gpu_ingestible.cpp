@@ -1,3 +1,4 @@
+#include <op/scan/csd_parquet_scan_internal.hpp>
 /*
  * Copyright 2026, Sirius Contributors.
  *
@@ -24,7 +25,11 @@
 #include <expression/ast/utils.hpp>
 #include <expression_evaluator/expression_evaluator.hpp>
 #include <expression_evaluator/gpu_expression_translator_internal.hpp>
-#include <flowcsd/flowcsd_stats.hpp>
+#include <espresso/csd_gpu_runtime.hpp>
+#include <espresso/espresso_stats.hpp>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <helper/type_conversions.hpp>
 #include <io/io_context.hpp>
 #include <io/io_errors.hpp>
@@ -99,6 +104,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -483,7 +489,9 @@ class parquet_batch_coalescer : public batch_coalescer {
         _dependencies.push_back(file->dependencies().front());
       }
       _produced_any      = true;
+      _acc_output_bytes  = memory::saturating_add(_acc_output_bytes, cur_output);
       _acc_working_bytes = memory::saturating_add(_acc_working_bytes, cur_working);
+      _acc_comp_bytes    = memory::saturating_add(_acc_comp_bytes, cur_comp);
       _acc_run_count     = memory::saturating_add(_acc_run_count, run_count);
       _acc_rows += cur_rows;
       cur_rgs.clear();
@@ -498,27 +506,50 @@ class parquet_batch_coalescer : public batch_coalescer {
 
     size_t processed = 0;
     for (; cursor < file->row_groups.size() && processed < quantum; ++cursor, ++processed) {
-      auto const& rg                 = file->row_groups[cursor];
+      auto const& rg                = file->row_groups[cursor];
+      auto const prospective_output = memory::saturating_add(
+        memory::saturating_add(_acc_output_bytes, cur_output), rg.output_bytes);
       auto const prospective_working = memory::saturating_add(
         memory::saturating_add(_acc_working_bytes, cur_working), rg.decode_working_bytes);
+      auto const prospective_comp = memory::saturating_add(
+        memory::saturating_add(_acc_comp_bytes, cur_comp), rg.compressed_bytes);
       auto const prospective_runs = memory::saturating_add(
         memory::saturating_add(_acc_run_count, cur_rgs.size()), std::size_t{1});
       auto const prospective_peak = _plan->has_user_virtual_columns() && prospective_runs > 1
                                       ? memory::saturating_mul(prospective_working, std::size_t{2})
                                       : prospective_working;
-      // Why separate KI3 cap (128 RGs / 1.5 GiB): SmartSSDs decode & filter in-drive (no 3-pass GPU
-      // decode scratch), and `sirius_gpu_scan_operator::no_history_peak_memory_estimate` reserves 1x
-      // `stats.bytes` (not 8x). 128 RGs / 1.5 GiB sustains 5-8 double-buffered batches/card across
-      // all 8/8 SmartSSDs while keeping UVM join queries (e.g., Q21) out of heavy host-RAM thrash.
-      std::size_t const effective_cap =
-        csd_ki3_enabled() ? std::max<std::size_t>(_cap, 1536ULL << 20) : _cap;
+      // Align KI3 splits strictly to multiples of 8 row groups (`prev_runs >= 16 && (prev_runs % 8) == 0`) so all 8
+      // SmartSSDs receive equal work (>= 2 RGs/card) while capping per-split output near Sirius's ~256 MiB batch size
+      // (avoiding 880 MB oversized splits that trigger multi-GB downgrade spills on Q17/Q21; cross-split tickets in
+      // `csd_gpu_runtime.cu` keep the SmartSSD pipeline 100% full across split boundaries with zero drain).
       bool const byte_cap_hit =
-        (!_slices.empty() || !cur_rgs.empty()) && effective_cap > 0 && prospective_peak > effective_cap;
+        !csd_ki3_enabled() && (!_slices.empty() || !cur_rgs.empty()) && _cap > 0 && prospective_peak > _cap;
       bool const row_cap_hit = (!_slices.empty() || !cur_rgs.empty()) &&
                                _acc_rows + cur_rows + rg.num_rows > cudf_max_rows;
+      // Named KI3 split-coalescing thresholds: soft caps target Sirius's ~256 MiB operator batch size at an 8-SSD
+      // stripe boundary (`prev_runs >= 16` and `% 8 == 0`, >= 2 row groups/card), while hard caps bound BAR4/BAR1
+      // staging and Spill headroom even when a single wide row group jumps past the soft cap.
+      constexpr std::size_t kKi3CardsPerStripe         = 8u;
+      constexpr std::size_t kKi3MinAlignedRuns         = 16u;
+      constexpr std::size_t kKi3SoftMaxRuns            = 32u;
+      constexpr std::size_t kKi3SoftMaxCompBytes       = 320ULL << 20;
+      constexpr std::size_t kKi3SoftMaxOutputBytes     = 256ULL << 20;
+      constexpr std::size_t kKi3SoftMaxVirtualWorkBytes = 512ULL << 20;
+      constexpr std::size_t kKi3HardMaxRuns            = 64u;
+      constexpr std::size_t kKi3HardMaxCompBytes       = 640ULL << 20;
+      constexpr std::size_t kKi3HardMaxOutputBytes     = 768ULL << 20;
+      constexpr std::size_t kKi3HardMaxPeakBytes       = 1792ULL << 20;
+      std::size_t const prev_runs = memory::saturating_add(_acc_run_count, cur_rgs.size());
+      bool const ki3_soft_hit =
+        prospective_runs > kKi3SoftMaxRuns || prospective_comp > kKi3SoftMaxCompBytes ||
+        prospective_output > kKi3SoftMaxOutputBytes ||
+        (_plan->has_user_virtual_columns() && prospective_working > kKi3SoftMaxVirtualWorkBytes);
+      bool const ki3_hard_hit =
+        prospective_runs > kKi3HardMaxRuns || prospective_comp > kKi3HardMaxCompBytes ||
+        prospective_output > kKi3HardMaxOutputBytes || prospective_peak > kKi3HardMaxPeakBytes;
       bool const ki3_cap_hit =
-        csd_ki3_enabled() && (!_slices.empty() || !cur_rgs.empty()) &&
-        (prospective_runs > 128 || prospective_working > (1536ULL << 20));
+        csd_ki3_enabled() && prev_runs > 0u &&
+        (ki3_hard_hit || (ki3_soft_hit && prev_runs >= kKi3MinAlignedRuns && (prev_runs % kKi3CardsPerStripe) == 0u));
       if (byte_cap_hit || row_cap_hit || ki3_cap_hit) {
         seal_file();
         return {emit_current(), false};
@@ -590,7 +621,9 @@ class parquet_batch_coalescer : public batch_coalescer {
     _slices.clear();
     _certificates.clear();
     _dependencies.clear();
+    _acc_output_bytes  = 0;
     _acc_working_bytes = 0;
+    _acc_comp_bytes    = 0;
     _acc_run_count     = 0;
     _acc_rows          = 0;
     clear_retained();
@@ -610,7 +643,9 @@ class parquet_batch_coalescer : public batch_coalescer {
   std::vector<split_materializer_certificate> _certificates;
   std::vector<split_dependencies> _dependencies;
   uint64_t _next_split_id        = 1;
+  std::size_t _acc_output_bytes  = 0;
   std::size_t _acc_working_bytes = 0;
+  std::size_t _acc_comp_bytes    = 0;
   std::size_t _acc_run_count     = 0;
   int64_t _acc_rows              = 0;
   std::vector<std::string> _partition_values;
@@ -966,116 +1001,326 @@ void parquet_gpu_ingestible::ensure_metadata_prepared()
     ensure_ki3_files_planned();
     return;
   }
+  // Why: in drop-in LM mode (`ESPRESSO_CSD_ENABLE=1`, `ESPRESSO_CSD_LATE_MAT=1`, `!csd_fpga_enabled()`),
+  // calling `cudf::io::datasource::create()` here opens KvikIO/cuFile (`cuFileDriverOpen()`) inside the query
+  // measurement window (+2.0 s/query) even on single-table queries (Q01/Q06) that never install late-mat.
+  // Drop-in LM populates table row counts and schema lazily via `prepare_csd_dropin_origin_metadata()` instead.
+  if (!csd_fpga_enabled()) { return; }
   std::call_once(_csd_meta_once, [this] {
-    flowcsd::espresso_scan_cpu_scope const cpu_scope{};
-    flowcsd::espresso_stage_scope const meta_scope{flowcsd::espresso_stage::metadata};
-    _csd_file_metadatas.resize(_file_paths.size());
-    _csd_original_schemas.resize(_file_paths.size());
-    std::uint64_t total_rows = 0;
-    for (std::size_t i = 0; i < _file_paths.size(); ++i) {
+    ::espresso::espresso_scan_cpu_scope const cpu_scope{};
+    ::espresso::espresso_stage_scope const meta_scope{::espresso::espresso_stage::metadata};
+    std::size_t const nfiles = _file_paths.size();
+    _csd_file_metadatas.resize(nfiles);
+    _csd_original_schemas.resize(nfiles);
+    std::vector<std::uint64_t> file_rows(nfiles, 0);
+
+    auto read_one = [&](std::size_t i) {
       auto ds     = cudf::io::datasource::create(_file_paths[i]);
       auto footer = fetch_plaintext_parquet_footer(*ds, _info->contract_id, _file_paths[i]);
       cudf::io::parquet::experimental::hybrid_scan_reader reader(
         cudf::host_span<std::uint8_t const>(footer->data(), footer->size()), *_natural_reader_options);
       auto parsed = std::make_shared<cudf::io::parquet::FileMetaData const>(reader.parquet_metadata());
-      // Extract the raw serialized `schema` field slice via `resolve_parquet_metadata`-equivalent scan.
-      std::vector<std::uint8_t> raw_schema;
-      {
-        // Parse compact Thrift FileMetaData field 2 (`schema`) boundaries.
-        std::size_t off     = 0;
-        std::size_t const n = footer->size();
-        auto const* bytes   = footer->data();
-        auto r_byte         = [&]() -> std::uint8_t {
-          if (off >= n) { throw std::runtime_error("truncated footer"); }
-          return bytes[off++];
-        };
-        auto r_varint = [&]() -> std::uint64_t {
-          std::uint64_t v = 0;
-          for (unsigned sh = 0; sh < 64; sh += 7) {
-            auto const b = r_byte();
-            v |= std::uint64_t(b & 0x7fu) << sh;
-            if (!(b & 0x80u)) { return v; }
-          }
-          throw std::runtime_error("invalid varint");
-        };
-        std::function<void(unsigned, bool)> skip_t = [&](unsigned tc, bool in_c) {
-          switch (tc) {
-            case 1:
-            case 2:
-              if (in_c) { r_byte(); }
-              return;
-            case 3: r_byte(); return;
-            case 4:
-            case 5:
-            case 6: r_varint(); return;
-            case 7: off += 8; return;
-            case 8: off += r_varint(); return;
-            case 9:
-            case 10: {
-              auto const h = r_byte();
-              std::uint64_t c = h >> 4;
-              if (c == 15) { c = r_varint(); }
-              for (std::uint64_t k = 0; k < c; ++k) { skip_t(h & 0xfu, true); }
-              return;
-            }
-            case 11: {
-              auto const c = r_varint();
-              if (c == 0) { return; }
-              auto const kv = r_byte();
-              for (std::uint64_t k = 0; k < c; ++k) {
-                skip_t(kv >> 4, true);
-                skip_t(kv & 0xfu, true);
-              }
-              return;
-            }
-            case 12:
-              for (;;) {
-                auto const h = r_byte();
-                if (h == 0) { return; }
-                if ((h >> 4) == 0) { r_varint(); }
-                skip_t(h & 0xfu, false);
-              }
-            default: throw std::runtime_error("invalid compact type");
-          }
-        };
-        int64_t fid = 0;
-        for (;;) {
-          auto const h = r_byte();
-          if (h == 0) { break; }
-          if (h >> 4) {
-            fid += (h >> 4);
-          } else {
-            auto const z = r_varint();
-            fid          = static_cast<int64_t>(z >> 1) ^ -static_cast<int64_t>(z & 1);
-          }
-          auto const start = off;
-          skip_t(h & 0xfu, false);
-          if (fid == 2) {
-            raw_schema.assign(bytes + start, bytes + off);
-            break;
-          }
-        }
-      }
-      total_rows += static_cast<std::uint64_t>(parsed->num_rows);
+      auto raw_schema = detail::extract_thrift_compact_schema_slice(
+        std::span<std::uint8_t const>(footer->data(), footer->size()));
+      file_rows[i]             = static_cast<std::uint64_t>(parsed->num_rows);
       _csd_file_metadatas[i]   = std::move(parsed);
       _csd_original_schemas[i] = std::move(raw_schema);
+    };
+
+    if (nfiles < 16u) {
+      for (std::size_t i = 0; i < nfiles; ++i) { read_one(i); }
+    } else {
+      constexpr std::size_t kMaxFooterWorkers = 16u;
+      std::size_t const n_workers = std::min<std::size_t>(kMaxFooterWorkers, nfiles);
+      std::atomic<std::size_t> next_i{0};
+      std::mutex err_mtx;
+      std::exception_ptr first_err;
+      std::vector<std::thread> workers;
+      workers.reserve(n_workers);
+      for (std::size_t w = 0; w < n_workers; ++w) {
+        workers.emplace_back([&]() {
+          for (;;) {
+            std::size_t const i = next_i.fetch_add(1u, std::memory_order_relaxed);
+            if (i >= nfiles) { break; }
+            try {
+              read_one(i);
+            } catch (...) {
+              std::lock_guard const lk(err_mtx);
+              if (!first_err) { first_err = std::current_exception(); }
+              next_i.store(nfiles, std::memory_order_relaxed);
+              break;
+            }
+          }
+        });
+      }
+      for (auto& th : workers) { th.join(); }
+      if (first_err) { std::rethrow_exception(first_err); }
     }
+
+    std::uint64_t total_rows = 0;
+    for (auto const r : file_rows) { total_rows += r; }
     _csd_total_table_rows = total_rows;
   });
 }
 
+void parquet_gpu_ingestible::prepare_csd_dropin_origin_metadata()
+{
+  if (!csd_late_mat_enabled() || csd_fpga_enabled() || _file_paths.empty()) { return; }
+  if (_plan->has_partitions() || _plan->has_user_virtual_columns() || _plan->output_layout.empty()) { return; }
+  if (!filter_is_ast_pushdown_complete()) { return; }
+
+  std::call_once(_csd_meta_once, [this] {
+    ::espresso::espresso_scan_cpu_scope const cpu_scope{};
+    ::espresso::espresso_stage_scope const meta_scope{::espresso::espresso_stage::metadata};
+    std::size_t const nfiles = _file_paths.size();
+
+    // Fast path: when `GpuRuntime` is already open (normal KI3 drop-in `ESPRESSO_CSD_EAGER_INIT=post_rmm`),
+    // read all footers in parallel over GPU NVMe (~1-2 ms, zero KvikIO `cuFileDriverOpen()`), warming the
+    // process-wide `plan_files_on_gpu` footer cache for Pass-2 `read_parquet_by_rowids`.
+    if (::espresso::csd::GpuRuntime::is_open()) {
+      ::espresso::csd::GpuStatPruneSpec const empty_spec{};
+      auto const footers = ::espresso::csd::GpuRuntime::get().plan_files_on_gpu(_file_paths, empty_spec);
+      std::uint64_t total_rows = 0;
+      for (auto const& f : footers) { total_rows += f.num_rows; }
+      _csd_total_table_rows = total_rows;
+      if (!footers.empty()) { _csd_original_schemas.push_back(footers.front().raw_schema); }
+      return;
+    }
+
+    // Fallback (host-XRT / runtime not yet opened): read Parquet footers with plain POSIX `pread` (never KvikIO).
+    std::vector<std::uint64_t> file_rows(nfiles, 0);
+    auto read_posix_footer = [&](std::size_t i) -> std::vector<std::uint8_t> {
+      int const fd = ::open(_file_paths[i].c_str(), O_RDONLY | O_CLOEXEC);
+      if (fd < 0) { throw std::runtime_error("prepare_csd_dropin_origin_metadata: open failed on " + _file_paths[i]); }
+      struct stat st{};
+      if (::fstat(fd, &st) != 0 || st.st_size < 12) {
+        ::close(fd);
+        throw std::runtime_error("prepare_csd_dropin_origin_metadata: invalid file size on " + _file_paths[i]);
+      }
+      std::uint8_t tail[8]{};
+      if (::pread(fd, tail, 8, st.st_size - 8) != 8 || std::memcmp(tail + 4, "PAR1", 4) != 0) {
+        ::close(fd);
+        throw std::runtime_error("prepare_csd_dropin_origin_metadata: missing PAR1 magic on " + _file_paths[i]);
+      }
+      std::uint32_t const flen = std::uint32_t(tail[0]) | (std::uint32_t(tail[1]) << 8) |
+                                 (std::uint32_t(tail[2]) << 16) | (std::uint32_t(tail[3]) << 24);
+      if (std::int64_t(flen) + 8 > st.st_size) {
+        ::close(fd);
+        throw std::runtime_error("prepare_csd_dropin_origin_metadata: truncated footer on " + _file_paths[i]);
+      }
+      std::vector<std::uint8_t> buf(flen);
+      ssize_t const got = ::pread(fd, buf.data(), flen, st.st_size - 8 - std::int64_t(flen));
+      ::close(fd);
+      if (got != static_cast<ssize_t>(flen)) {
+        throw std::runtime_error("prepare_csd_dropin_origin_metadata: short footer read on " + _file_paths[i]);
+      }
+      return buf;
+    };
+
+    auto parse_one = [&](std::size_t i) {
+      auto const footer_bytes = read_posix_footer(i);
+      cudf::io::parquet::experimental::hybrid_scan_reader reader(
+        cudf::host_span<std::uint8_t const>(footer_bytes.data(), footer_bytes.size()), *_natural_reader_options);
+      auto const parsed = reader.parquet_metadata();
+      file_rows[i]      = static_cast<std::uint64_t>(parsed.num_rows);
+      if (i == 0u) {
+        _csd_original_schemas.push_back(detail::extract_thrift_compact_schema_slice(
+          std::span<std::uint8_t const>(footer_bytes.data(), footer_bytes.size())));
+      }
+    };
+
+    parse_one(0u);
+    for (std::size_t i = 1; i < nfiles; ++i) { parse_one(i); }
+    std::uint64_t total_rows = 0;
+    for (auto const r : file_rows) { total_rows += r; }
+    _csd_total_table_rows = total_rows;
+  });
+}
+
+std::vector<std::size_t> parquet_gpu_ingestible::filter_referenced_output_positions() const
+{
+  std::vector<std::size_t> out;
+  if (!_duckdb_filter_expression || !_plan) { return out; }
+
+  // Collect M-space batch column indices referenced by the Pass-1 `WHERE` expression.
+  std::unordered_set<std::size_t> filter_batch_indices;
+  std::function<void(duckdb::Expression const&)> collect_refs = [&](duckdb::Expression const& expr) {
+    if (expr.GetExpressionClass() == duckdb::ExpressionClass::BOUND_REF) {
+      filter_batch_indices.insert(
+        static_cast<std::size_t>(expr.Cast<duckdb::BoundReferenceExpression>().Index()));
+    }
+    duckdb::ExpressionIterator::EnumerateChildren(expr, collect_refs);
+  };
+  collect_refs(*_duckdb_filter_expression);
+
+  for (std::size_t out_pos = 0; out_pos < _plan->output_layout.size(); ++out_pos) {
+    auto const& entry = _plan->output_layout[out_pos];
+    if (entry.source == scan_plan::output_entry::DATA && filter_batch_indices.count(entry.idx) > 0) {
+      out.push_back(out_pos);
+    }
+  }
+  return out;
+}
+
+double parquet_gpu_ingestible::estimated_pass1_filter_selectivity() const noexcept
+{
+  if (!_duckdb_filter_expression) { return 1.0; }
+  std::unique_ptr<sirius::ast::node> root;
+  try {
+    root = sirius::ast::from_duckdb(*_duckdb_filter_expression);
+  } catch (...) {
+    return 1.0;
+  }
+  if (!root) { return 1.0; }
+
+  // System-R per-column selectivity factors for local scan predicates (grouped by column index so
+  // `col >= lo AND col <= hi` counts as one range predicate rather than squaring `0.25`).
+  constexpr double kEqSelectivity    = 0.10;
+  constexpr double kRangeSelectivity = 0.25;
+  constexpr double kNeqSelectivity   = 0.50;
+  constexpr double kLikeSelectivity  = 0.10;
+  constexpr double kMinSelectivity   = 0.001;
+
+  auto extract_ref_idx = [](sirius::ast::node const& n) -> std::optional<std::size_t> {
+    if (auto const* ref = std::get_if<sirius::ast::reference>(&n.v)) {
+      return static_cast<std::size_t>(ref->column_index);
+    }
+    return std::nullopt;
+  };
+
+  std::function<double(sirius::ast::node const&)> estimate_node;
+  auto estimate_conjunction = [&](sirius::ast::node const& n) -> double {
+    std::vector<sirius::ast::node const*> conjs;
+    std::function<void(sirius::ast::node const&)> flatten_and = [&](sirius::ast::node const& e) {
+      if (auto const* c = std::get_if<sirius::ast::conjunction>(&e.v);
+          c != nullptr && c->op == sirius::ast::conjunction::kind::op_and) {
+        for (auto const& ch : c->children) {
+          if (ch) { flatten_and(*ch); }
+        }
+        return;
+      }
+      conjs.push_back(&e);
+    };
+    flatten_and(n);
+
+    std::unordered_map<std::size_t, double> per_col_sel;
+    double extra_sel = 1.0;
+    auto update_col  = [&](std::size_t col, double sel) {
+      auto it = per_col_sel.find(col);
+      if (it == per_col_sel.end()) {
+        per_col_sel.emplace(col, sel);
+      } else {
+        it->second = std::min(it->second, sel);
+      }
+    };
+
+    for (auto const* c : conjs) {
+      if (auto const* conj = std::get_if<sirius::ast::conjunction>(&c->v);
+          conj != nullptr && conj->op == sirius::ast::conjunction::kind::op_or) {
+        extra_sel *= estimate_node(*c);
+      } else if (auto const* cmp = std::get_if<sirius::ast::comparison>(&c->v)) {
+        std::optional<std::size_t> col;
+        if (cmp->left) { col = extract_ref_idx(*cmp->left); }
+        if (!col.has_value() && cmp->right) { col = extract_ref_idx(*cmp->right); }
+        double sel = 1.0;
+        switch (cmp->op) {
+          case sirius::comparison_type::equal:
+          case sirius::comparison_type::not_distinct_from: sel = kEqSelectivity; break;
+          case sirius::comparison_type::lt:
+          case sirius::comparison_type::le:
+          case sirius::comparison_type::gt:
+          case sirius::comparison_type::ge: sel = kRangeSelectivity; break;
+          case sirius::comparison_type::not_equal:
+          case sirius::comparison_type::distinct_from: sel = kNeqSelectivity; break;
+          default: sel = 1.0; break;
+        }
+        if (col.has_value()) {
+          update_col(*col, sel);
+        } else {
+          extra_sel *= sel;
+        }
+      } else if (auto const* bt = std::get_if<sirius::ast::between>(&c->v)) {
+        if (bt->input) {
+          if (auto col = extract_ref_idx(*bt->input); col.has_value()) {
+            update_col(*col, kRangeSelectivity);
+            continue;
+          }
+        }
+        extra_sel *= kRangeSelectivity;
+      } else if (auto const* inl = std::get_if<sirius::ast::in_list>(&c->v)) {
+        std::size_t const k = std::max<std::size_t>(1u, inl->values.size());
+        double const sel    = inl->negated ? kNeqSelectivity : std::min(0.50, kEqSelectivity * static_cast<double>(k));
+        if (inl->probe) {
+          if (auto col = extract_ref_idx(*inl->probe); col.has_value()) {
+            update_col(*col, sel);
+            continue;
+          }
+        }
+        extra_sel *= sel;
+      } else if (auto const* fn = std::get_if<sirius::ast::function_call>(&c->v)) {
+        using enum sirius::function_id;
+        auto const fid = fn->function();
+        if (fid == contains || fid == prefix || fid == suffix || fid == like) {
+          extra_sel *= kLikeSelectivity;
+        } else if (fid == not_like) {
+          extra_sel *= kNeqSelectivity;
+        }
+      }
+    }
+    double total = extra_sel;
+    for (auto const& [_, s] : per_col_sel) { total *= s; }
+    return std::clamp(total, kMinSelectivity, 1.0);
+  };
+
+  estimate_node = [&](sirius::ast::node const& n) -> double {
+    if (auto const* disj = std::get_if<sirius::ast::conjunction>(&n.v);
+        disj != nullptr && disj->op == sirius::ast::conjunction::kind::op_or) {
+      double sum_sel = 0.0;
+      for (auto const& ch : disj->children) {
+        if (ch) { sum_sel += estimate_node(*ch); }
+      }
+      return std::clamp(sum_sel, kMinSelectivity, 1.0);
+    }
+    return estimate_conjunction(n);
+  };
+
+  return estimate_node(*root);
+}
+
+bool parquet_gpu_ingestible::filter_is_ast_pushdown_complete() const
+{
+  if (!_duckdb_filter_expression) { return true; }
+  if (!_reader_pushdown_is_complete || !_reader_pushdown_expression) { return false; }
+  auto sirius_ast = sirius::ast::from_duckdb(*_reader_pushdown_expression);
+  if (!sirius_ast) { return false; }
+  auto name_resolver = [this](duckdb::idx_t ref_index) -> std::string {
+    return _plan->batch_column_name(ref_index);
+  };
+  gpu_expression_translator translator(cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+  return translator.translate_expression_with_names(*sirius_ast, name_resolver).has_value();
+}
+
 std::shared_ptr<late_mat::csd_table_origin const> parquet_gpu_ingestible::build_csd_table_origin() const
 {
-  if (_file_paths.empty() || _csd_file_metadatas.size() != _file_paths.size() ||
-      _csd_original_schemas.size() != _file_paths.size()) {
-    return nullptr;
+  if (_file_paths.empty()) { return nullptr; }
+  if (csd_fpga_enabled()) {
+    if (_csd_file_metadatas.size() != _file_paths.size() || _csd_original_schemas.size() != _file_paths.size()) {
+      return nullptr;
+    }
+  } else {
+    // Drop-in LM Pass 2 delegates to `espresso::cudf_io::read_parquet_by_rowids(file_paths, ...)` and only needs
+    // `_csd_original_schemas.front()` for the NOT-NULL schema eligibility check at deferral install time.
+    if (_csd_original_schemas.empty()) { return nullptr; }
   }
   if (_plan->has_partitions() || _plan->has_user_virtual_columns() || _plan->output_layout.empty()) {
     return nullptr;
   }
   auto const table_name =
     std::filesystem::path(_file_paths.front()).parent_path().filename().string();
-  if (csd_is_gpu_string_filter_scan(table_name) && !(table_name == "hits" && csd_late_mat_enabled())) {
+  if (csd_fpga_enabled() && csd_is_gpu_string_filter_scan(table_name)) {
+    return nullptr;
+  }
+  if (!csd_fpga_enabled() && !filter_is_ast_pushdown_complete()) {
     return nullptr;
   }
 
@@ -1186,22 +1431,26 @@ void parquet_gpu_ingestible::ensure_ki3_files_planned()
         null_preds.push_back({_plan->batch_column_name(pred.batch_index), pred.expects_null});
       }
 
-      auto planned = csd_ki3_plan_table_files(_file_paths, target_cols, null_preds);
-      _ki3_planned_files.resize(planned.size());
-      _csd_file_metadatas.resize(planned.size());
-      _csd_original_schemas.resize(planned.size());
+      auto planned           = csd_ki3_plan_table_files(_file_paths, target_cols, null_preds);
+      std::size_t const nfiles = planned.size();
+      _ki3_planned_files.resize(nfiles);
+      _csd_file_metadatas.resize(nfiles);
+      _csd_original_schemas.resize(nfiles);
       std::uint64_t total_rows = 0;
-      for (std::size_t idx = 0; idx < planned.size(); ++idx) {
+      for (std::size_t idx = 0; idx < nfiles; ++idx) {
+        total_rows += static_cast<std::uint64_t>(planned[idx].file_metadata->num_rows);
+        _csd_file_metadatas[idx]   = planned[idx].file_metadata;
+        _csd_original_schemas[idx] = planned[idx].original_schema;
+      }
+
+      auto finalize_one = [&](std::size_t idx) {
         auto const& fp = _file_paths[idx];
         if (_info->profiles->counters) {
           _info->profiles->counters->parquet_phase(fp, true);
           _info->profiles->counters->parquet_metadata(fp, false);
         }
-        auto& pf                 = planned[idx];
-        total_rows += static_cast<std::uint64_t>(pf.file_metadata->num_rows);
-        _csd_file_metadatas[idx]   = pf.file_metadata;
-        _csd_original_schemas[idx] = pf.original_schema;
-        parquet_encryption_evidence encryption{false, false, true};
+        auto& pf = planned[idx];
+        parquet_encryption_evidence const encryption{false, false, true};
         _ki3_planned_files[idx] = finalize_file_scan_info(fp,
                                                           idx,
                                                           /*sirius_ds=*/nullptr,
@@ -1212,6 +1461,37 @@ void parquet_gpu_ingestible::ensure_ki3_files_planned()
                                                           encryption,
                                                           pf.footer_byte_len,
                                                           std::move(pf.retained_row_groups));
+      };
+
+      if (nfiles < 16u) {
+        for (std::size_t idx = 0; idx < nfiles; ++idx) { finalize_one(idx); }
+      } else {
+        std::size_t const hw_threads  = std::max<std::size_t>(1u, std::thread::hardware_concurrency());
+        std::size_t const num_workers = std::min<std::size_t>({nfiles / 4u, std::size_t{32}, hw_threads});
+        std::atomic<std::size_t> next_idx{0};
+        std::mutex err_mutex;
+        std::exception_ptr first_err;
+        std::vector<std::thread> workers;
+        workers.reserve(num_workers);
+        for (std::size_t w = 0; w < num_workers; ++w) {
+          workers.emplace_back([&]() {
+            ::espresso::espresso_scan_cpu_scope const worker_cpu_scope{};
+            for (;;) {
+              std::size_t const idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+              if (idx >= nfiles) { break; }
+              try {
+                finalize_one(idx);
+              } catch (...) {
+                std::lock_guard const lk(err_mutex);
+                if (!first_err) { first_err = std::current_exception(); }
+                next_idx.store(nfiles, std::memory_order_relaxed);
+                break;
+              }
+            }
+          });
+        }
+        for (auto& t : workers) { t.join(); }
+        if (first_err) { std::rethrow_exception(first_err); }
       }
       _csd_total_table_rows = total_rows;
     } catch (...) {
@@ -1227,8 +1507,8 @@ void parquet_gpu_ingestible::ensure_ki3_files_planned()
 std::unique_ptr<scan_info> parquet_gpu_ingestible::build_file_scan_info(
   std::string const& file_path, std::size_t file_index, std::shared_ptr<io::ioctx> const& io_ctx)
 {
-  flowcsd::espresso_scan_cpu_scope const cpu_scope{};
-  flowcsd::espresso_stage_scope const meta_scope{flowcsd::espresso_stage::metadata};
+  ::espresso::espresso_scan_cpu_scope const cpu_scope{};
+  ::espresso::espresso_stage_scope const meta_scope{::espresso::espresso_stage::metadata};
   if (_execution_completion && _execution_completion->injections &&
       _execution_completion->injections->hold_footer_index == file_index + 1) {
     _execution_completion->hold_footer_for_testing(file_index + 1);
@@ -1559,9 +1839,9 @@ std::unique_ptr<scan_info> parquet_gpu_ingestible::finalize_file_scan_info(
   if (prepruned_row_groups.has_value()) {
     row_group_indices = std::move(*prepruned_row_groups);
   } else {
-    // flowcsd row_groups_total: every footer row group, once per file of this scan
+    // espresso row_groups_total: every footer row group, once per file of this scan
     // (this metadata scan runs once per file).
-    flowcsd::add_count(flowcsd::event_counter::row_groups_total, metadata.row_groups.size());
+    ::espresso::add_count(::espresso::event_counter::row_groups_total, metadata.row_groups.size());
     hybrid_scan_reader reader(metadata, opts);
     row_group_indices = reader.all_row_groups(opts);
     // Virtual columns are not available to the reader, but physical footer pruning is.
@@ -1952,119 +2232,6 @@ filtered_table parquet_gpu_ingestible::materialize_metadata_to_table(
     auto const table_name =
       std::filesystem::path(split.rg_slices.front().file_path).parent_path().filename().string();
     bool const gpu_string_filter = csd_is_gpu_string_filter_scan(table_name);
-    bool const has_csd_deferral  = _csd_deferred_output != nullptr && !_csd_deferred_output->empty();
-
-    if (gpu_string_filter && has_csd_deferral && !_plan->data_columns.empty()) {
-      // Combine residual GPU string filtering with Post-Join / Post-TopN CSD Late Materialization (e.g., ClickBench
-      // Q23 `SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10`): Pass 1 scans ONLY the
-      // non-deferred output columns (`EventTime`) plus the residual filter columns (`URL`) and extracts 64-bit CSD
-      // `rowid`s; `post_filter_and_project` evaluates the GPU filter and captures `survivors`, which gathers the
-      // surviving `rowid`s before `TOP_N` cuts to `LIMIT 10`.
-      std::vector<bool> needed_d(_plan->data_columns.size(), false);
-      for (std::size_t out_pos = 0; out_pos < _plan->output_layout.size(); ++out_pos) {
-        if (_csd_deferred_output->defers(out_pos)) { continue; }
-        auto const& entry = _plan->output_layout[out_pos];
-        if (entry.source == scan_plan::output_entry::DATA && entry.idx < needed_d.size()) {
-          needed_d[entry.idx] = true;
-        }
-      }
-      if (!_residual.empty()) {
-        if (auto filter_ast = _residual.against({}, false)) {
-          sirius::ast::visit_references(*filter_ast, [&](sirius::ast::reference const& ref) {
-            if (ref.column_index < needed_d.size()) { needed_d[ref.column_index] = true; }
-          });
-        }
-      }
-      std::vector<std::string> scan_names;
-      for (std::size_t d = 0; d < needed_d.size(); ++d) {
-        if (needed_d[d]) { scan_names.push_back(_plan->data_columns[d].name); }
-      }
-      if (scan_names.empty()) {
-        needed_d[0] = true;
-        scan_names.push_back(_plan->data_columns[0].name);
-      }
-
-      std::unique_ptr<cudf::column> raw_rowids;
-      auto partial = materialize_csd_fpga(sources, scan_names, stream, mr_ref, nullptr, &raw_rowids);
-      if (!all_slices_pruned) {
-        for (auto const& slice : split.rg_slices) {
-          if (_info->profiles->counters) {
-            _info->profiles->counters->parquet_phase(slice.file_path, false);
-          }
-        }
-      }
-
-      auto const pre_rows = partial->num_rows();
-      auto partial_cols   = partial->release();
-      std::vector<std::unique_ptr<cudf::column>> full_d_cols;
-      full_d_cols.reserve(needed_d.size());
-      std::size_t scan_cursor = 0;
-      for (std::size_t d = 0; d < needed_d.size(); ++d) {
-        if (needed_d[d]) {
-          full_d_cols.push_back(std::move(partial_cols.at(scan_cursor++)));
-        } else if (pre_rows == 0) {
-          full_d_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::INT8}));
-        } else {
-          full_d_cols.push_back(std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT8},
-                                                               pre_rows,
-                                                               rmm::device_buffer(std::size_t(pre_rows), stream, mr_ref),
-                                                               rmm::device_buffer{},
-                                                               0));
-        }
-      }
-      auto full_d_tbl = std::make_unique<cudf::table>(std::move(full_d_cols));
-
-      std::unique_ptr<cudf::column> survivors;
-      auto kept_proj = post_filter_and_project(
-        op::scan::filtered_table{owning_table_view{std::move(full_d_tbl)}, op::scan::filter_state::UNFILTERED},
-        mem_space,
-        stream,
-        like_swar_fastpath,
-        like_cache,
-        &survivors,
-        _csd_deferred_output->output_positions);
-
-      auto const post_rows = kept_proj->num_rows();
-      std::unique_ptr<cudf::column> final_rowids;
-      if (post_rows == 0) {
-        final_rowids = cudf::make_empty_column(cudf::data_type{cudf::type_id::UINT64});
-      } else if (survivors != nullptr) {
-        auto gathered = cudf::gather(cudf::table_view{{raw_rowids->view()}},
-                                     survivors->view(),
-                                     cudf::out_of_bounds_policy::DONT_CHECK,
-                                     rmm::cuda_stream_view{stream.get()},
-                                     mr_ref);
-        final_rowids  = std::move(gathered->release().front());
-      } else {
-        final_rowids = std::move(raw_rowids);
-      }
-      if (!final_rowids || final_rowids->size() != post_rows) {
-        throw std::runtime_error("[parquet_gpu_ingestible] filtered CSD rowid count mismatch");
-      }
-      flowcsd::add_espresso_flow_bytes(flowcsd::espresso_flow::gpu_materialized,
-                                       std::uint64_t(post_rows) * sizeof(std::uint64_t));
-
-      auto kept_cols = kept_proj->release();
-      std::vector<std::unique_ptr<cudf::column>> spliced;
-      spliced.reserve(_plan->output_layout.size());
-      cudf::numeric_scalar<std::int8_t> zero_i8(0, true, stream, mr_ref);
-      std::size_t kept_idx = 0;
-      for (std::size_t i = 0; i < _plan->output_layout.size(); ++i) {
-        if (_csd_deferred_output->defers(i)) {
-          if (i == _csd_deferred_output->rowid_position()) {
-            spliced.push_back(std::move(final_rowids));
-          } else if (post_rows == 0) {
-            spliced.push_back(cudf::make_empty_column(cudf::data_type{late_mat::kPlaceholderType}));
-          } else {
-            spliced.push_back(cudf::make_column_from_scalar(zero_i8, post_rows, stream, mr_ref));
-          }
-        } else {
-          spliced.push_back(std::move(kept_cols.at(kept_idx++)));
-        }
-      }
-      return op::scan::filtered_table{owning_table_view{std::make_unique<cudf::table>(std::move(spliced))},
-                                      op::scan::filter_state::ROW_FILTERED_AND_PROJECTED};
-    }
 
     std::vector<std::string> target_cols;
     if (gpu_string_filter) {
@@ -2140,6 +2307,43 @@ filtered_table parquet_gpu_ingestible::materialize_metadata_to_table(
   if (reader_filter_root) { opts.set_filter(*reader_filter_root); }
 
   rmm::device_async_resource_ref mr_ref(mem_space.get_default_allocator());
+
+  // Zero-catalog AST-driven Pass 1 for CSD Late Materialization (`ESPRESSO_CSD_ENABLE=1` + `ESPRESSO_CSD_LATE_MAT=1`
+  // without legacy `ESPRESSO_CSD_FPGA` catalog bypass): compiles `reader_filter_root` directly via `espresso::cudf_io::
+  // read_parquet_with_csd_rowids` in `LD_PRELOAD`ed `libcudf.so` and splices hardware `UINT64` rowids.
+  if (csd_late_mat_enabled() && _csd_deferred_output != nullptr && !_csd_deferred_output->empty() &&
+      !_plan->has_partitions() && !_plan->has_user_virtual_columns() && !_plan->output_layout.empty()) {
+    std::vector<parquet_source> sources;
+    sources.reserve(split.rg_slices.size());
+    for (auto const& slice : split.rg_slices) {
+      sources.push_back(parquet_source{slice.datasource,
+                                       slice.file_metadata,
+                                       slice.row_group_indices,
+                                       slice.original_schema,
+                                       slice.file_path,
+                                       static_cast<std::uint32_t>(slice.file_index)});
+      if (!all_slices_pruned && _info->profiles->counters) {
+        _info->profiles->counters->reader_call(slice.file_path);
+      }
+    }
+    std::vector<std::string> target_cols;
+    target_cols.reserve(_plan->output_layout.size());
+    for (auto const& entry : _plan->output_layout) {
+      if (entry.source == scan_plan::output_entry::DATA) {
+        target_cols.push_back(_plan->data_columns.at(entry.idx).name);
+      }
+    }
+    auto deferred_table = materialize_csd_ast_pass1_with_rowids(
+      sources, target_cols, _csd_deferred_output, reader_filter_root, stream, mr_ref);
+    if (!all_slices_pruned && _info->profiles->counters) {
+      for (auto const& slice : split.rg_slices) {
+        _info->profiles->counters->parquet_phase(slice.file_path, false);
+      }
+    }
+    return op::scan::filtered_table{owning_table_view{std::move(deferred_table)},
+                                    op::scan::filter_state::ROW_FILTERED_AND_PROJECTED};
+  }
+
   std::unique_ptr<cudf::table> table;
   if (_plan->has_user_virtual_columns() && !all_slices_pruned) {
     // Preserve provenance without relying on multi-source output order.
@@ -2417,6 +2621,78 @@ std::optional<std::size_t> parquet_gpu_ingestible::output_prefix_width() const n
 std::vector<std::size_t> parquet_gpu_ingestible::materialized_column_order() const
 {
   return _plan->columns.materialized_primary_indices;
+}
+
+std::unique_ptr<csd_ingestible_staged_split> parquet_gpu_ingestible::stage_csd_ki3_split(
+  scan_info const& info,
+  bool allow_device_tier,
+  std::optional<rmm::device_async_resource_ref> device_tier_mr)
+{
+  auto const& split = static_cast<parquet_split_info const&>(info);
+  auto out          = std::make_unique<csd_ingestible_staged_split>();
+  out->all_slices_pruned =
+    !split.rg_slices.empty() &&
+    std::all_of(split.rg_slices.begin(), split.rg_slices.end(), [](row_group_slice const& s) {
+      return s.row_group_indices.empty();
+    });
+
+  std::vector<parquet_source> sources;
+  sources.reserve(split.rg_slices.size());
+  out->slice_paths.reserve(split.rg_slices.size());
+  for (auto const& slice : split.rg_slices) {
+    sources.push_back(parquet_source{slice.datasource,
+                                     slice.file_metadata,
+                                     slice.row_group_indices,
+                                     slice.original_schema,
+                                     slice.file_path,
+                                     static_cast<std::uint32_t>(slice.file_index)});
+    out->slice_paths.push_back(slice.file_path);
+    if (!out->all_slices_pruned && _info->profiles->counters) {
+      _info->profiles->counters->reader_call(slice.file_path);
+    }
+  }
+
+  auto const table_name       = std::filesystem::path(split.rg_slices.front().file_path).parent_path().filename().string();
+  out->gpu_string_filter      = csd_is_gpu_string_filter_scan(table_name);
+  ::espresso::csd::GpuStageAEvacOptions evac_opts{};
+  evac_opts.allow_device_tier = allow_device_tier;
+  evac_opts.device_tier_mr    = device_tier_mr;
+
+  std::vector<std::string> target_cols;
+  if (out->gpu_string_filter) {
+    target_cols = _plan->data_column_names();
+  } else if (!_plan->output_layout.empty()) {
+    target_cols.reserve(_plan->output_layout.size());
+    for (auto const& entry : _plan->output_layout) {
+      if (entry.source == scan_plan::output_entry::DATA) {
+        target_cols.push_back(_plan->data_columns.at(entry.idx).name);
+      }
+    }
+  }
+  out->fpga_staged = stage_csd_fpga_ki3(
+    std::move(sources), std::move(target_cols), out->gpu_string_filter ? nullptr : _csd_deferred_output, evac_opts);
+  return out;
+}
+
+op::scan::filtered_table parquet_gpu_ingestible::unpack_staged_csd_ki3_split(
+  std::unique_ptr<csd_ingestible_staged_split> staged,
+  cucascade::memory::memory_space const& mem_space,
+  ::cuda::stream_ref stream,
+  bool /*like_swar_fastpath*/,
+  std::shared_ptr<const sirius::like_multiliteral_cache> /*like_cache*/,
+  std::function<void()> on_slab_released)
+{
+  rmm::device_async_resource_ref mr_ref(mem_space.get_default_allocator());
+  auto table = unpack_csd_fpga_ki3(std::move(staged->fpga_staged), stream, mr_ref);
+  if (on_slab_released) { on_slab_released(); }
+  if (!staged->all_slices_pruned) {
+    for (auto const& path : staged->slice_paths) {
+      if (_info->profiles->counters) { _info->profiles->counters->parquet_phase(path, false); }
+    }
+  }
+  auto const state = staged->gpu_string_filter ? op::scan::filter_state::UNFILTERED
+                                               : op::scan::filter_state::ROW_FILTERED_AND_PROJECTED;
+  return op::scan::filtered_table{owning_table_view{std::move(table)}, state};
 }
 
 }  // namespace sirius::op::scan

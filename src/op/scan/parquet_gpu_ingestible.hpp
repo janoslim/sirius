@@ -352,8 +352,13 @@ class parquet_gpu_ingestible : public gpu_ingestible {
 
   void ensure_metadata_prepared() override;
 
+  /// Lazily prepare table row counts and the first file's raw Parquet schema for drop-in CSD late materialization
+  /// (`!csd_fpga_enabled()`) without invoking KvikIO (`cuFileDriverOpen()`). Called only for multi-scan queries.
+  void prepare_csd_dropin_origin_metadata();
+
   /// Build the SmartSSD table origin (`file_paths`, `file_metadatas`, `original_schemas`, scan output `column_names`)
-  /// after `ensure_metadata_prepared()` has run; returns nullptr when the scan cannot participate in CSD late-mat.
+  /// after `ensure_metadata_prepared()` (or `prepare_csd_dropin_origin_metadata()`) has run; returns nullptr when the
+  /// scan cannot participate in CSD late-mat.
   [[nodiscard]] std::shared_ptr<late_mat::csd_table_origin const> build_csd_table_origin() const;
 
   void set_csd_deferred_output(late_mat::deferred_scan_output const* deferred) noexcept
@@ -362,6 +367,18 @@ class parquet_gpu_ingestible : public gpu_ingestible {
   }
 
   [[nodiscard]] std::uint64_t total_table_rows() const noexcept { return _csd_total_table_rows; }
+
+  /// Output positions in `_plan->output_layout` that are referenced by `_duckdb_filter_expression` (Pass-1 `WHERE`
+  /// filter). Used by A1 Guard (a) so columns already scanned for Pass-1 filtering are excluded from Pass-2 deferral.
+  [[nodiscard]] std::vector<std::size_t> filter_referenced_output_positions() const;
+
+  /// First-principles System-R Pass-1 filter selectivity estimate in `(0.0, 1.0]` derived from `_duckdb_filter_expression`
+  /// (returns `1.0` when unfiltered). Used by A1 Guard (c) to skip Pass 2 when Pass 1 already discards >95% of rows.
+  [[nodiscard]] double estimated_pass1_filter_selectivity() const noexcept;
+
+  /// True when the scan has no row filter or its full filter translates cleanly into a cuDF AST expression for
+  /// zero-catalog Pass-1 pushdown (`read_parquet_with_csd_rowids`).
+  [[nodiscard]] bool filter_is_ast_pushdown_complete() const;
 
   [[nodiscard]] bool has_processed_all_metadata() const override;
 
@@ -405,6 +422,22 @@ class parquet_gpu_ingestible : public gpu_ingestible {
   {
     return _filter_analysis;
   }
+
+  /// Stage A (background SmartSSD scan producer): execute hardware scan + compact-tile evacuation without GPU unpack.
+  [[nodiscard]] std::unique_ptr<struct csd_ingestible_staged_split> stage_csd_ki3_split(
+    scan_info const& info,
+    bool allow_device_tier,
+    std::optional<rmm::device_async_resource_ref> device_tier_mr = std::nullopt);
+
+  /// Stage B (worker-side just-in-time GPU unpack): unpack `staged` onto `worker_stream` and release the compact slab
+  /// via `on_slab_released` immediately before running any residual GPU string filter.
+  [[nodiscard]] filtered_table unpack_staged_csd_ki3_split(
+    std::unique_ptr<struct csd_ingestible_staged_split> staged,
+    cucascade::memory::memory_space const& mem_space,
+    ::cuda::stream_ref worker_stream,
+    bool like_swar_fastpath,
+    std::shared_ptr<const sirius::like_multiliteral_cache> like_cache,
+    std::function<void()> on_slab_released);
 
  private:
   /// Read one file's footer, prune its row groups against the filter, and record
@@ -517,7 +550,7 @@ class parquet_gpu_ingestible : public gpu_ingestible {
   std::vector<std::unique_ptr<scan_info>> _ki3_planned_files;
   std::exception_ptr _ki3_plan_error;
 
-  // Retained per-file footers & raw schemas for post-join survival-bitmap CSD Pass 2 (`FLOWCSD_CSD_LATE_MAT=1`).
+  // Retained per-file footers & raw schemas for post-join survival-bitmap CSD Pass 2 (`ESPRESSO_CSD_LATE_MAT=1`).
   std::once_flag _csd_meta_once;
   std::vector<std::shared_ptr<cudf::io::parquet::FileMetaData const>> _csd_file_metadatas;
   std::vector<std::vector<std::uint8_t>> _csd_original_schemas;
@@ -528,6 +561,16 @@ class parquet_gpu_ingestible : public gpu_ingestible {
   // AST-capable filters are ANDed into the parquet reader filter; membership filtering happens in
   // the downstream dynamic-filter operator.
   std::shared_ptr<sirius::op::sirius_dynamic_filter_set> _sirius_dynamic_filters;
+};
+
+struct csd_ingestible_staged_split {
+  bool gpu_string_filter = false;
+  bool all_slices_pruned = false;
+  std::vector<std::string> slice_paths;
+  csd_fpga_ki3_staged fpga_staged;
+
+  [[nodiscard]] std::size_t total_slab_bytes() const noexcept { return fpga_staged.runtime_staged.total_bytes; }
+  [[nodiscard]] std::size_t gpu_slab_bytes() const noexcept { return fpga_staged.runtime_staged.gpu_bytes; }
 };
 
 std::shared_ptr<parquet_gpu_ingestible> make_ingestible(

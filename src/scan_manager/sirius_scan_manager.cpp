@@ -21,7 +21,7 @@
 #include "cudf/cudf_utils.hpp"
 #include "data/data_batch_utils.hpp"
 #include "exec/thread_pool.hpp"
-#include "flowcsd/flowcsd_stats.hpp"
+#include "espresso/espresso_stats.hpp"
 #include "helper/numeric_narrowing.hpp"
 #include "helper/type_conversions.hpp"
 #include "io/cache/prefetching_cache.hpp"
@@ -1328,7 +1328,7 @@ void install_rider_deferrals(std::vector<rider_candidate> const& candidates,
   }
 }
 
-// ── SmartSSD Post-Join Survival-Bitmap Late Materialization (`FLOWCSD_CSD_LATE_MAT=1`) ────────────────────────────
+// ── SmartSSD Post-Join Survival-Bitmap Late Materialization (`ESPRESSO_CSD_LATE_MAT=1`) ────────────────────────────
 
 /// Known primary/unique key columns on the benchmark schemas, used to prove `group_key_extension` and rider bijection.
 bool is_known_unique_csd_column(std::string const& table, std::string const& col) noexcept
@@ -1528,6 +1528,69 @@ void coalesce_probe_concat_for_csd_port(op::sirius_physical_operator const* port
   }
 }
 
+/// True when `root` (the opposite input subtree of a `HASH_JOIN`) applies a selective row filter or reduction
+/// (`FILTER`, `DYNAMIC_FILTER`, `TOP_N`/`LIMIT`, `SEMI`/`ANTI` join, or a `TABLE_SCAN` carrying a pushed-down row filter).
+bool csd_subtree_is_selective(op::sirius_physical_operator const* root)
+{
+  if (root == nullptr) { return false; }
+  switch (root->type) {
+    case op::SiriusPhysicalOperatorType::FILTER:
+    case op::SiriusPhysicalOperatorType::DYNAMIC_FILTER:
+    case op::SiriusPhysicalOperatorType::TOP_N:
+    case op::SiriusPhysicalOperatorType::MERGE_TOP_N:
+    case op::SiriusPhysicalOperatorType::LIMIT:
+    case op::SiriusPhysicalOperatorType::STREAMING_LIMIT:
+      return true;
+    case op::SiriusPhysicalOperatorType::TABLE_SCAN:
+      if (auto const* scan = dynamic_cast<op::scan::sirius_gpu_scan_operator const*>(root)) {
+        return scan->get_ingestible().has_row_filter();
+      }
+      return false;
+    case op::SiriusPhysicalOperatorType::HASH_JOIN: {
+      auto const& join = static_cast<op::sirius_physical_hash_join const&>(*root);
+      if (join.join_type == duckdb::JoinType::SEMI || join.join_type == duckdb::JoinType::ANTI ||
+          join.join_type == duckdb::JoinType::RIGHT_SEMI || join.join_type == duckdb::JoinType::RIGHT_ANTI) {
+        return true;
+      }
+      break;
+    }
+    default: break;
+  }
+  for (auto const& ch : root->children) {
+    if (csd_subtree_is_selective(ch.get())) { return true; }
+  }
+  return false;
+}
+
+/// A1 Guard (b): true when at least one `HASH_JOIN` crossed between `scan_op` and `port` is selective (either a
+/// semi/anti/inequality join or an inner join whose opposite input carries a row filter/reduction).
+/// Why: joining a filtered fact table against an unfiltered primary-key lookup table (e.g. TPC-H Q14 `part`, 100%
+/// pass-through) does not reduce surviving rows, so Pass 2 would re-scan the same rows for zero savings.
+bool csd_ride_crosses_selective_join(op::sirius_physical_operator const& scan_op,
+                                     op::sirius_physical_operator const& port)
+{
+  auto const* from = &scan_op;
+  for (auto const* node = scan_op.get_parent_op(); node != nullptr && node != &port;
+       from = node, node = node->get_parent_op()) {
+    if (node->type != op::SiriusPhysicalOperatorType::HASH_JOIN || node->children.size() != 2) { continue; }
+    auto const& join = static_cast<op::sirius_physical_hash_join const&>(*node);
+    if (join.join_type == duckdb::JoinType::SEMI || join.join_type == duckdb::JoinType::ANTI ||
+        join.join_type == duckdb::JoinType::RIGHT_SEMI || join.join_type == duckdb::JoinType::RIGHT_ANTI) {
+      return true;
+    }
+    for (auto const& cond : join.conditions) {
+      if (cond.comparison != sirius::comparison_type::equal) { return true; }
+    }
+    auto const* other = (node->children[0].get() == from) ? node->children[1].get() : node->children[0].get();
+    if (csd_subtree_is_selective(other)) { return true; }
+  }
+  return false;
+}
+
+/// First-principles A1 Guard (c) cost thresholds for non-group-extended SmartSSD Pass-2 scans.
+constexpr std::uint64_t CSD_LATE_MAT_A1_MIN_UNCOLLAPSED_TABLE_ROWS = 100'000'000ULL;  // skip < 100M row scans (e.g. Q11 partsupp 80M)
+constexpr double CSD_LATE_MAT_A1_MIN_PASS1_SELECTIVITY             = 0.05;            // skip when Pass-1 WHERE alone leaves <= 5% rows (e.g. Q19)
+
 late_mat_outcome install_csd_late_materialization(
   op::scan::sirius_gpu_scan_operator& scan_op,
   op::scan::parquet_gpu_ingestible& pq_ing,
@@ -1535,24 +1598,61 @@ late_mat_outcome install_csd_late_materialization(
 {
   if (pq_ing.total_table_rows() < 1000ULL) { return late_mat_outcome{.may_ride_along = true}; }
 
+  // A1 Guard (a): exclude columns already scanned for the Pass-1 `WHERE` filter (e.g., Q3 `o_orderdate`,
+  // Q7 `l_shipdate`) before weighing deferral bundles so Pass 2 never re-reads already-filtered columns.
+  auto const filter_referenced = pq_ing.filter_referenced_output_positions();
+
   // Why `rowid_bytes = 0` with `min_value_bytes = 8`: the SmartSSD synthesizes `UINT64` rowids
   // on the GPU from the survival bitvector (0 bytes over NVMe, FPGA, CSD DRAM, or PCIe), while
   // requiring >= 8 B/row of deferred columns ensures GPU DRAM usage never increases across joins.
   late_mat::defer_policy const csd_policy{
     .min_value_bytes = 8, .min_value_x_boundaries = 8, .min_boundaries = 1, .rowid_bytes = 0};
-  auto const planned = sirius::planner::plan_deferral(scan_op, csd_policy, /*csd_post_join=*/true);
+  auto const planned =
+    sirius::planner::plan_deferral(scan_op, csd_policy, /*csd_post_join=*/true, filter_referenced);
   if (!planned.installable()) { return late_mat_outcome{.may_ride_along = true}; }
 
   auto* port                                     = planned.port;
   std::vector<std::size_t> const* port_positions = &planned.port_positions;
   op::sirius_physical_operator const* port_input = planned.port_input;
   bool fanned_out                                = planned.fanned_out_at_port;
+  bool group_extended                            = false;
   if (auto const proof = admit_csd_group_key_extension(planned, *csd_origin)) {
     port           = planned.group_extension->port;
     port_positions = &planned.group_extension->port_positions;
     port_input     = planned.group_extension->port_input;
     fanned_out     = false;
+    group_extended = true;
   } else if (planned.join_crossings == 0) {
+    return late_mat_outcome{.may_ride_along = true};
+  }
+
+  // A1 Guard (b): skip Pass 2 when no crossed join has a selective opposite side (e.g., Q14 unfiltered `part` join).
+  if (!group_extended && !csd_ride_crosses_selective_join(scan_op, *port)) {
+    SIRIUS_LOG_INFO("[csd-late-mat] A1 guard (b): skipping operator {} ({}) — no selective join input before {} (id={})",
+                    scan_op.get_operator_id(),
+                    csd_origin->table_name,
+                    port->get_name(),
+                    port->get_operator_id());
+    return late_mat_outcome{.may_ride_along = true};
+  }
+
+  // A1 Guard (c): skip uncollapsed Pass 2 for smaller tables (< 100M rows, e.g., Q11 `partsupp`) or when Pass-1
+  // `WHERE` predicates alone already reduce rows to <= 5% (e.g., Q19 `lineitem`), where eager Pass 1 is faster.
+  if (!group_extended && pq_ing.total_table_rows() < CSD_LATE_MAT_A1_MIN_UNCOLLAPSED_TABLE_ROWS) {
+    SIRIUS_LOG_INFO("[csd-late-mat] A1 guard (c): skipping operator {} ({}) — small uncollapsed scan ({} rows < {})",
+                    scan_op.get_operator_id(),
+                    csd_origin->table_name,
+                    pq_ing.total_table_rows(),
+                    CSD_LATE_MAT_A1_MIN_UNCOLLAPSED_TABLE_ROWS);
+    return late_mat_outcome{.may_ride_along = true};
+  }
+  double const est_pass1_sel = pq_ing.estimated_pass1_filter_selectivity();
+  if (!group_extended && est_pass1_sel <= CSD_LATE_MAT_A1_MIN_PASS1_SELECTIVITY) {
+    SIRIUS_LOG_INFO("[csd-late-mat] A1 guard (c): skipping operator {} ({}) — selective Pass-1 WHERE (est sel {:.4f} <= {:.2f})",
+                    scan_op.get_operator_id(),
+                    csd_origin->table_name,
+                    est_pass1_sel,
+                    CSD_LATE_MAT_A1_MIN_PASS1_SELECTIVITY);
     return late_mat_outcome{.may_ride_along = true};
   }
 
@@ -1595,7 +1695,7 @@ late_mat_outcome install_csd_late_materialization(
   sirius::planner::neutralize_carrier_restores(planned.carrier_restores, *port);
   pq_ing.set_csd_deferred_output(&scan_op.deferred_output());
   coalesce_probe_concat_for_csd_port(port_input);
-  flowcsd::add_espresso_count(flowcsd::espresso_count::late_mat_deferrals, 1);
+  espresso::add_espresso_count(espresso::espresso_count::late_mat_deferrals, 1);
   SIRIUS_LOG_INFO("[csd-late-mat] operator {} ({}): deferring {} column(s) ({} B/row net) to {} (id={})",
                   scan_op.get_operator_id(),
                   csd_origin->table_name,
@@ -1644,10 +1744,14 @@ void install_csd_rider_deferrals(std::vector<csd_rider_candidate> const& candida
     auto const& csd_origin   = cand.csd_origin;
     if (pq_ing.total_table_rows() < 1000ULL) { continue; }
 
+    // A1 Guard (a): riders also exclude columns already read by Pass-1 `WHERE` predicates.
+    auto const rider_filter_refs = pq_ing.filter_referenced_output_positions();
+
     // Why `rowid_bytes = 0`: riders share the same GPU-synthesized bitvector rowid path (0 PCIe bytes).
     late_mat::defer_policy const rider_policy{
       .min_value_bytes = 4, .min_value_x_boundaries = 0, .min_boundaries = 1, .rowid_bytes = 0};
-    auto const planned = sirius::planner::plan_deferral(scan_op, rider_policy, /*csd_post_join=*/true);
+    auto const planned =
+      sirius::planner::plan_deferral(scan_op, rider_policy, /*csd_post_join=*/true, rider_filter_refs);
     if (!planned.installable() || !planned.group_extension.has_value()) { continue; }
     auto const& extension = *planned.group_extension;
     auto* port            = extension.port;
@@ -1692,7 +1796,7 @@ void install_csd_rider_deferrals(std::vector<csd_rider_candidate> const& candida
     sirius::planner::neutralize_carrier_restores(planned.carrier_restores, *port);
     pq_ing.set_csd_deferred_output(&scan_op.deferred_output());
     out_spans.push_back({&scan_op, port});
-    flowcsd::add_espresso_count(flowcsd::espresso_count::late_mat_deferrals, 1);
+    espresso::add_espresso_count(espresso::espresso_count::late_mat_deferrals, 1);
   }
 }
 
@@ -1733,7 +1837,7 @@ sirius_scan_manager::sirius_scan_manager(
   if (_config.backend == scan_manager::io_backend::tutti &&
       !sirius::io::tutti::tutti_service::configured()) {
     throw std::runtime_error(
-      "[sirius_scan_manager] backend=tutti needs sirius.flowcsd.tutti_runtime_config and a "
+      "[sirius_scan_manager] backend=tutti needs sirius.espresso.tutti_runtime_config and a "
       "Sirius built with SIRIUS_TUTTI_BRIDGE_DIR");
   }
   if (_config.backend == scan_manager::io_backend::sirius ||
@@ -2322,13 +2426,26 @@ void sirius_scan_manager::prepare_for_query(
   }
   install_rider_deferrals(rider_candidates, installed_rides);
   if (op::scan::csd_late_mat_enabled()) {
-    std::vector<csd_rider_candidate> csd_candidates;
+    // Why: CSD late-mat requires crossing at least one join (`install_csd_late_materialization` /
+    // `admit_csd_group_key_extension`). In drop-in mode (`!csd_fpga_enabled()`), skip origin metadata preparation
+    // completely on single-scan queries (e.g., TPC-H Q01/Q06) and prepare it lazily only for multi-scan queries.
+    std::size_t disk_parquet_scans = 0;
     for (auto const& scan_entry : state->scans) {
-      if (!std::holds_alternative<query_scan_manager_state::disk_scan>(scan_entry.source)) { continue; }
-      auto* pq_ing = dynamic_cast<op::scan::parquet_gpu_ingestible*>(&scan_entry.op->get_ingestible());
-      if (pq_ing == nullptr) { continue; }
-      if (auto csd_origin = pq_ing->build_csd_table_origin()) {
-        csd_candidates.push_back({scan_entry.op, pq_ing, std::move(csd_origin)});
+      if (std::holds_alternative<query_scan_manager_state::disk_scan>(scan_entry.source) &&
+          dynamic_cast<op::scan::parquet_gpu_ingestible*>(&scan_entry.op->get_ingestible()) != nullptr) {
+        ++disk_parquet_scans;
+      }
+    }
+    std::vector<csd_rider_candidate> csd_candidates;
+    if (op::scan::csd_fpga_enabled() || disk_parquet_scans >= 2u) {
+      for (auto const& scan_entry : state->scans) {
+        if (!std::holds_alternative<query_scan_manager_state::disk_scan>(scan_entry.source)) { continue; }
+        auto* pq_ing = dynamic_cast<op::scan::parquet_gpu_ingestible*>(&scan_entry.op->get_ingestible());
+        if (pq_ing == nullptr) { continue; }
+        if (!op::scan::csd_fpga_enabled()) { pq_ing->prepare_csd_dropin_origin_metadata(); }
+        if (auto csd_origin = pq_ing->build_csd_table_origin()) {
+          csd_candidates.push_back({scan_entry.op, pq_ing, std::move(csd_origin)});
+        }
       }
     }
     // Arbitrate shared consumer ports largest-table-first (`lineitem` -> `orders` -> `partsupp` -> `customer` -> ...).
@@ -2410,12 +2527,73 @@ void sirius_scan_manager::start_metadata_processing(query_scan_manager_state& st
     iceberg->begin_preparation(
       std::make_shared<op::scan::iceberg_dv_attempt>(info->deferred, state.ledger));
   }
+  // When Espresso Key Idea 3 (`$ESPRESSO_CSD_KI3=1`) runs on a single GPU, open the metadata coordinator's pending
+  // split credit window (`max_pending_results >= 1024`, `max_inflight_jobs = 1` for deterministic `[d0..d7]` round-robin
+  // file striping!) so ALL lightweight `parquet_split_info` structs register immediately into `espresso_ki3_prefetcher`
+  // without stalling at 8 splits behind downstream GPU SQL operators.
+  preparation_options prep_opts = state.preparation;
+  std::vector<op::scan::sirius_gpu_scan_operator*> csd_parquet_scans;
+  std::size_t csd_total_files = 0;
+  cucascade::memory::memory_space* csd_gpu_space = nullptr;
+  if (op::scan::csd_ki3_enabled()) {
+    auto gpu_spaces = _reservation_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+    if (gpu_spaces.size() == 1) {
+      csd_gpu_space =
+        _reservation_manager.get_memory_space(cucascade::memory::Tier::GPU, gpu_spaces.front()->get_device_id());
+      if (csd_gpu_space != nullptr) {
+        for (auto& scan : state.scans) {
+          if (std::holds_alternative<query_scan_manager_state::disk_scan>(scan.source) &&
+              dynamic_cast<op::scan::parquet_gpu_ingestible*>(&scan.op->get_ingestible()) != nullptr) {
+            csd_parquet_scans.push_back(scan.op);
+            csd_total_files += scan.op->get_ingestible().table_info().file_paths().size();
+          }
+        }
+      }
+    }
+  }
+  if (!csd_parquet_scans.empty()) {
+    if (op::scan::csd_ki3_gpu_footer_enabled() && csd_parquet_scans.size() > 1u) {
+      std::vector<std::string> all_csd_files;
+      all_csd_files.reserve(csd_total_files);
+      for (auto* scan_op : csd_parquet_scans) {
+        auto const paths = scan_op->get_ingestible().table_info().file_paths();
+        all_csd_files.insert(all_csd_files.end(), paths.begin(), paths.end());
+      }
+      op::scan::csd_ki3_preplan_query_files(all_csd_files);
+    }
+    // Named coordinator credit floors for SmartSSD KI3 streaming scans so multi-file splits never stall behind
+    // metadata-to-split handoff while `max_inflight_jobs = 1` preserves deterministic `d0..d7` file dispatch order.
+    constexpr std::size_t kCsdMinPendingSplitCredits = 1024;
+    constexpr std::size_t kCsdPendingFileMargin      = 64;
+    constexpr std::size_t kCsdMinActiveUnits         = 128;
+    constexpr std::size_t kCsdMinControlWork         = 64;
+    constexpr std::size_t kCsdMinDrainQuantum        = 256;
+    std::size_t const split_headroom = std::max<std::size_t>(kCsdMinPendingSplitCredits,
+                                                             csd_total_files + kCsdPendingFileMargin);
+    prep_opts.max_inflight_jobs      = 1;
+    prep_opts.max_active_units       = std::max<std::size_t>(prep_opts.max_active_units, kCsdMinActiveUnits);
+    prep_opts.max_pending_results    = std::max<std::size_t>(prep_opts.max_pending_results, split_headroom);
+    prep_opts.max_control_work       = std::max<std::size_t>(prep_opts.max_control_work, kCsdMinControlWork);
+    prep_opts.drain_quantum          = std::max<std::size_t>(prep_opts.drain_quantum, kCsdMinDrainQuantum);
+    state.csd_prefetcher             = espresso_ki3_prefetcher::create(csd_parquet_scans.size(), csd_gpu_space);
+  }
   state.coordinator = std::make_unique<preparation_coordinator>(
-    *state.completion, *state.dispatcher, state.preparation);
-  for (auto& scan : state.scans)
-    if (auto* disk = std::get_if<query_scan_manager_state::disk_scan>(&scan.source))
+    *state.completion, *state.dispatcher, prep_opts);
+
+  std::size_t csd_order = 0;
+  for (auto& scan : state.scans) {
+    if (auto* disk = std::get_if<query_scan_manager_state::disk_scan>(&scan.source)) {
+      if (state.csd_prefetcher &&
+          dynamic_cast<op::scan::parquet_gpu_ingestible*>(&scan.op->get_ingestible()) != nullptr) {
+        if (auto* slot = state.metadata_processor->find_slot(scan.op->get_operator_id())) {
+          slot->csd_prefetcher = state.csd_prefetcher;
+          slot->csd_scan_order = csd_order++;
+        }
+      }
       state.metadata_processor->register_coordinator_source(
         scan.op, *disk->provider, *state.coordinator);
+    }
+  }
   state.coordinator->set_interrupt_check(std::move(interrupted));
   state.coordinator->arm();
 }
@@ -2641,6 +2819,10 @@ void sirius_scan_manager::query_scan_manager_state::drain() noexcept
     completion->release_footer_for_testing(completion->injections->hold_footer_index);
   // Stop the prefetcher first: it holds shared_ptrs to the operators'
   // connectors and must not convert batches while per-query state is torn down.
+  if (csd_prefetcher) {
+    csd_prefetcher->stop();
+    csd_prefetcher.reset();
+  }
   if (prefetcher) {
     prefetcher->stop();
     if (physical_counters && physical_counters->track_units) {
