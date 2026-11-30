@@ -423,6 +423,10 @@ class parquet_gpu_ingestible : public gpu_ingestible {
     return _filter_analysis;
   }
 
+  /// Extract safe SmartSSD FPGA 4-interval string pre-filter hints from an immediately-parent `FILTER` operator
+  /// (e.g., `Q22` `substring(c_phone, 1, 2) IN (...)` placed above `GPU_SCAN` by DuckDB).
+  void attach_csd_parent_filter_hints(sirius::ast::node const& filter_expr);
+
   /// Stage A (background SmartSSD scan producer): execute hardware scan + compact-tile evacuation without GPU unpack.
   [[nodiscard]] std::unique_ptr<struct csd_ingestible_staged_split> stage_csd_ki3_split(
     scan_info const& info,
@@ -438,6 +442,14 @@ class parquet_gpu_ingestible : public gpu_ingestible {
     bool like_swar_fastpath,
     std::shared_ptr<const sirius::like_multiliteral_cache> like_cache,
     std::function<void()> on_slab_released);
+
+  /// Background Stage-B pre-unpack: unpack `staged.fpga_staged` onto a dedicated non-blocking producer stream while
+  /// downstream `GPU SQL` executes on `worker_stream`, synchronize that producer stream to release the compact slab
+  /// safely, store the ready `filtered_table` in `staged.preunpacked`, and return its GPU allocation size (bytes).
+  [[nodiscard]] std::size_t preunpack_staged_csd_ki3_split(
+    struct csd_ingestible_staged_split& staged,
+    cucascade::memory::memory_space const& mem_space,
+    ::cuda::stream_ref unpack_stream);
 
  private:
   /// Read one file's footer, prune its row groups against the filter, and record
@@ -557,6 +569,18 @@ class parquet_gpu_ingestible : public gpu_ingestible {
   std::uint64_t _csd_total_table_rows                       = 0;
   late_mat::deferred_scan_output const* _csd_deferred_output = nullptr;
 
+  // Catalog-free native SmartSSD filter lowering state (`ESPRESSO_CSD_NATIVE=1`), built once per scan.
+  struct csd_cached_native_filter_state;
+  csd_native_filter_spec* ensure_native_csd_filter_prepared();
+  [[nodiscard]] bool native_csd_needs_residual() const noexcept;
+  [[nodiscard]] std::vector<csd_ki3_null_predicate> collect_csd_null_predicates() const;
+
+  std::shared_ptr<duckdb::Expression> _optional_primary_filter_expression;
+  std::vector<csd_native_string_predicate> _parent_filter_string_hints;
+  std::once_flag _csd_native_filter_once;
+  std::shared_ptr<csd_cached_native_filter_state> _csd_native_filter_state;
+  std::once_flag _csd_dyn_filter_merged_once;
+
   // Dynamic join filters shared with the producing hash join; null when none are wired.
   // AST-capable filters are ANDed into the parquet reader filter; membership filtering happens in
   // the downstream dynamic-filter operator.
@@ -568,6 +592,9 @@ struct csd_ingestible_staged_split {
   bool all_slices_pruned = false;
   std::vector<std::string> slice_paths;
   csd_fpga_ki3_staged fpga_staged;
+  // Populated asynchronously by `espresso_ki3_prefetcher` when GPU headroom is ample so Stage-B GPU unpack overlaps
+  // concurrently behind downstream `GPU SQL` instead of stalling `worker_stream`.
+  std::optional<filtered_table> preunpacked;
 
   [[nodiscard]] std::size_t total_slab_bytes() const noexcept { return fpga_staged.runtime_staged.total_bytes; }
   [[nodiscard]] std::size_t gpu_slab_bytes() const noexcept { return fpga_staged.runtime_staged.gpu_bytes; }

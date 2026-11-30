@@ -39,7 +39,7 @@
 #include "expression/ast/utils.hpp"
 #include "expression_evaluator/ast_supported_types.hpp"
 #include "expression_evaluator/gpu_expression_translator_internal.hpp"
-#include "flowcsd/flowcsd_stats.hpp"
+#include "espresso/espresso_stats.hpp"
 #include "helper/numeric_narrowing.hpp"
 #include "helper/type_conversions.hpp"
 #include "log/logging.hpp"
@@ -919,7 +919,7 @@ partition_strategy compute_hash_join_partition_strategy(uint64_t total_bytes,
   // rejected at construction.
   if (is_mark) { build_probe = true; }
 
-  // Setting (라) of the FlowCSD fork: a join that one hash table can serve but whose build is over
+  // Setting (라) of the Espresso fork: a join that one hash table can serve but whose build is over
   // the hash-table budget runs unpartitioned with its hash-table state in managed memory, provided
   // the build fits one cuDF table (the folded build batch is a single cudf::table).
   bool const managed_hash_state =
@@ -1021,7 +1021,7 @@ partition_strategy sirius_physical_hash_join::get_partition_strategy(
   if (strategy.managed_hash_state) {
     _managed_hash_state.store(true, std::memory_order_release);
     SIRIUS_LOG_INFO(
-      "[flowcsd] hash join id {} ({}) runs unpartitioned with its hash-table state in managed "
+      "[espresso] hash join id {} ({}) runs unpartitioned with its hash-table state in managed "
       "memory: build {} bytes, {} rows, max_build_hash_table_bytes {}",
       this->get_operator_id(),
       duckdb::JoinTypeToString(join_type),
@@ -1146,9 +1146,9 @@ void sirius_physical_hash_join::discard_build_only_slots_if_probe_complete()
       {
         auto ro = batch->to_read_only();
         if (auto* ms = ro.get_memory_space(); ms != nullptr) { device_id = ms->get_device_id(); }
-        // FlowCSD: a dropped batch that is still spilled was written to NVMe for nothing.
+        // Espresso: a dropped batch that is still spilled was written to NVMe for nothing.
         if (ro.get_current_tier() == cucascade::memory::Tier::DISK) {
-          SIRIUS_LOG_INFO("[flowcsd] hash join {} discards spilled build batch {} (broadcast slot {})",
+          SIRIUS_LOG_INFO("[espresso] hash join {} discards spilled build batch {} (broadcast slot {})",
                           this->get_operator_id(),
                           batch->get_batch_id(),
                           p);
@@ -1414,11 +1414,11 @@ std::pair<bool, bool> sirius_physical_hash_join::refresh_cross_schedule()
     for (auto const& d : collect_cross_schedule_discards(_cross, probe_finished, build_finished)) {
       auto* port = d.is_build ? build_port : probe_port;
       auto batch = port->repo->pop_data_batch_by_id(d.batch_id, d.partition);
-      // FlowCSD: a fully-consumed batch that is still spilled was written to NVMe for nothing.
+      // Espresso: a fully-consumed batch that is still spilled was written to NVMe for nothing.
       // try_to_read_only: never wait here on a lock held by a concurrent downgrade.
       auto ro = batch ? batch->try_to_read_only() : std::nullopt;
       if (ro && ro->get_current_tier() == cucascade::memory::Tier::DISK) {
-        SIRIUS_LOG_INFO("[flowcsd] hash join {} discards spilled {} batch {} (partition {})",
+        SIRIUS_LOG_INFO("[espresso] hash join {} discards spilled {} batch {} (partition {})",
                         this->get_operator_id(),
                         d.is_build ? "build" : "probe",
                         d.batch_id,
@@ -2011,11 +2011,11 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                       build_start)
               .count();
-          flowcsd::add_count(flowcsd::event_counter::managed_hash_joins, 1);
+          espresso::add_count(espresso::event_counter::managed_hash_joins, 1);
           std::string placement;
           enum_to_string(memory::managed_hash_state()->placement(), placement);
           SIRIUS_LOG_INFO(
-            "[flowcsd] hash join id {} ({}) built its hash table in managed memory ({}): build {} "
+            "[espresso] hash join id {} ({}) built its hash table in managed memory ({}): build {} "
             "rows, {} bytes, {:.1f} ms",
             this->get_operator_id(),
             duckdb::JoinTypeToString(join_type),

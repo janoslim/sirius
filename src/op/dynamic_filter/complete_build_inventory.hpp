@@ -118,7 +118,7 @@ class build_arrival_ledger final {
     std::size_t repository_batches;  ///< Batches currently queued in the input repository
     std::size_t partition_count;     ///< Physical partitions of the build PARTITION
     /// The build accumulates its filter although it has one partition: a hash join that keeps its
-    /// hash-table state in managed memory (FlowCSD fork, setting (라)) replaces a partitioned join
+    /// hash-table state in managed memory (Espresso fork, setting (라)) replaces a partitioned join
     /// and accumulates like it. A one-partition build otherwise publishes from the whole build.
     bool single_partition_accumulation = false;
   };

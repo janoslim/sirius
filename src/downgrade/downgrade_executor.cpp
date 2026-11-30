@@ -20,8 +20,8 @@
 #include "data/convertible_data_batch.hpp"
 #include "data/convertible_gpu_pipeline_task.hpp"
 #include "downgrade/spill_policy.hpp"
-#include "flowcsd/flowcsd_config.hpp"
-#include "flowcsd/flowcsd_stats.hpp"
+#include "espresso/espresso_config.hpp"
+#include "espresso/espresso_stats.hpp"
 #include "log/logging.hpp"
 
 #include <nvtx3/nvtx3.hpp>
@@ -180,13 +180,13 @@ void downgrade_executor::processing_loop()
     auto* source_space = _reservation_manager.get_memory_space(_space_id.tier, _space_id.device_id);
 
     // Build target spaces list: for GPU->HOST downgrade, target is HOST tier followed by DISK tier.
-    // FlowCSD direct disk spill skips the HOST tier: GPU batches go straight to DISK, where the
+    // Espresso direct disk spill skips the HOST tier: GPU batches go straight to DISK, where the
     // Tutti spill converters write them GPU -> NVMe (data/tutti_spill_converters.hpp).
     // NUMA preference (from downgrade_executor_config, v1.0 dd86dd0 intent re-authored on the
     // post-#637 architecture): if preferred_numa_node is set, stable_partition the matching HOST
     // space(s) to the front of target_spaces so cand->convert() tries the NUMA-local space first.
     std::vector<const cucascade::memory::memory_space*> target_spaces;
-    if (_space_id.tier == cucascade::memory::Tier::GPU && !flowcsd::config().direct_disk_spill) {
+    if (_space_id.tier == cucascade::memory::Tier::GPU && !espresso::config().direct_disk_spill) {
       auto host_span =
         _reservation_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
       // Copy span -> vector before reordering: the span is a view into the manager's
@@ -363,7 +363,7 @@ void downgrade_executor::processing_loop()
                     if (i < host_end_idx) {
                       host_target_stats.batches.fetch_add(1, std::memory_order_relaxed);
                       host_target_stats.bytes.fetch_add((*result)[i], std::memory_order_relaxed);
-                      flowcsd::add_bytes(flowcsd::byte_counter::host_spill_write, (*result)[i]);
+                      espresso::add_bytes(espresso::byte_counter::host_spill_write, (*result)[i]);
                     } else {
                       disk_target_stats.batches.fetch_add(1, std::memory_order_relaxed);
                       disk_target_stats.bytes.fetch_add((*result)[i], std::memory_order_relaxed);
@@ -447,8 +447,8 @@ void downgrade_executor::processing_loop()
                   if (i < host_end_idx) {
                     host_target_stats.batches.fetch_add(1, std::memory_order_relaxed);
                     host_target_stats.bytes.fetch_add((*result)[i], std::memory_order_relaxed);
-                    // FlowCSD: shows the upstream GPU->HOST spill path was (not) taken.
-                    flowcsd::add_bytes(flowcsd::byte_counter::host_spill_write, (*result)[i]);
+                    // Espresso: shows the upstream GPU->HOST spill path was (not) taken.
+                    espresso::add_bytes(espresso::byte_counter::host_spill_write, (*result)[i]);
                   } else {
                     disk_target_stats.batches.fetch_add(1, std::memory_order_relaxed);
                     disk_target_stats.bytes.fetch_add((*result)[i], std::memory_order_relaxed);
@@ -547,9 +547,9 @@ bool downgrade_executor::has_viable_downgrade_target() const
   // DISK is an effectively unbounded sink and a valid target for any source tier.
   if (has_disk_tier()) { return true; }
 
-  // FlowCSD direct disk spill never targets HOST (processing_loop skips it), so without a DISK
+  // Espresso direct disk spill never targets HOST (processing_loop skips it), so without a DISK
   // tier nothing is viable.
-  if (flowcsd::config().direct_disk_spill) { return false; }
+  if (espresso::config().direct_disk_spill) { return false; }
 
   // Without a disk tier, only a GPU source has a lower tier to downgrade to (HOST). processing_loop
   // only adds HOST target spaces when the source is GPU, so a HOST (or other) source has no target

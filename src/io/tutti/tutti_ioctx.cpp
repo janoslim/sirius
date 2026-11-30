@@ -16,8 +16,8 @@
 
 #include "io/tutti/tutti_ioctx.hpp"
 
-#include "flowcsd/flowcsd_config.hpp"
-#include "flowcsd/flowcsd_stats.hpp"
+#include "espresso/espresso_config.hpp"
+#include "espresso/espresso_stats.hpp"
 #include "io/tutti/tutti_service.hpp"
 #include "log/logging.hpp"
 
@@ -97,7 +97,7 @@ size_t direct_host_read(tutti_io_object const& file, size_t offset, size_t size,
   // Stop as soon as the wanted bytes are in: at the end of the file pread
   // returns short, and a second pread from that unaligned position would fail
   // under O_DIRECT.
-  flowcsd::trace_scope read_trace{flowcsd::trace_category::meta_pread};
+  espresso::trace_scope read_trace{espresso::trace_category::meta_pread};
   std::uint32_t preads = 0;
   size_t filled        = 0;
   while (aligned_begin + filled < wanted_end) {
@@ -119,9 +119,9 @@ size_t direct_host_read(tutti_io_object const& file, size_t offset, size_t size,
   }
   // metadata_read counts what the kernel read (whole blocks), so it can be checked
   // against the block-layer counters of the Tutti SSDs.
-  flowcsd::add_bytes(flowcsd::byte_counter::metadata_read, filled);
-  if (flowcsd::trace_enabled()) {
-    read_trace.set_io({filled, flowcsd::tutti_device_index(file.object_path()), preads});
+  espresso::add_bytes(espresso::byte_counter::metadata_read, filled);
+  if (espresso::trace_enabled()) {
+    read_trace.set_io({filled, espresso::tutti_device_index(file.object_path()), preads});
   }
   std::memcpy(dst, bounce.get() + (offset - aligned_begin), size);
   return size;
@@ -156,17 +156,17 @@ stream_reads& reads_for_stream(std::vector<stream_reads>& groups, cudaStream_t s
   return groups.emplace_back(stream_reads{stream, {}, {}});
 }
 
-/// One tutti_service::read, with this backend's share of the FlowCSD statistics.
+/// One tutti_service::read, with this backend's share of the Espresso statistics.
 void read_through_tutti(tutti_service& service, tutti_io_object const& file, stream_reads const& group)
 {
   transfer_stats stats;
   {
     // nvme_read covers Tutti submit -> completion plus the slab -> destination copies.
-    flowcsd::timed_scope const nvme_read{flowcsd::time_category::nvme_read};
+    espresso::timed_scope const nvme_read{espresso::time_category::nvme_read};
     stats = service.read(file.file_id(), group.reads, staging_pool::scan, group.stream);
   }
-  flowcsd::add_bytes(flowcsd::byte_counter::nvme_read_issued, stats.issued_bytes);
-  flowcsd::add_count(flowcsd::event_counter::io_requests, stats.requests);
+  espresso::add_bytes(espresso::byte_counter::nvme_read_issued, stats.issued_bytes);
+  espresso::add_count(espresso::event_counter::io_requests, stats.requests);
 }
 
 /// Read every slice and return the bytes read.  @p settle(index, true) runs as
@@ -245,7 +245,7 @@ tutti_ioctx::tutti_ioctx() : _service(tutti_service::instance()) {}
 
 bool tutti_ioctx::claims(std::string_view path) noexcept
 {
-  auto const& prefixes = flowcsd::config().tutti_path_prefixes;
+  auto const& prefixes = espresso::config().tutti_path_prefixes;
   return std::any_of(prefixes.begin(), prefixes.end(), [path](std::string const& prefix) {
     return path.starts_with(prefix);
   });

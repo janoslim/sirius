@@ -64,9 +64,7 @@ set(SIRIUS_LINK_LIBRARIES
     OpenSSL::Crypto
     absl::any_invocable
     kvikio::kvikio
-    ${FLOWCSD_XRT_COREUTIL}
-    ${FLOWCSD_TUTTI_NVM}
-    CUDA::cuda_driver)  # Key Idea 3 GPU runtime (src/flowcsd/CMakeLists.txt)
+    espresso::espresso)
 if(BUILD_WITH_CTRACK)
   list(APPEND SIRIUS_LINK_LIBRARIES $<BUILD_INTERFACE:ctrack::ctrack>)
 endif()
@@ -172,7 +170,7 @@ set_target_properties(
              EXPORT_NAME sirius
              VERSION "${PROJECT_VERSION}"
              SOVERSION 0
-             INSTALL_RPATH "$ORIGIN;${FLOWCSD_XRT_DIR}/lib;${FLOWCSD_TUTTI_LIBNVM_DIR}"
+             INSTALL_RPATH "$ORIGIN;$<TARGET_SONAME_FILE_DIR:espresso::espresso>"
              INSTALL_REMOVE_ENVIRONMENT_RPATH ON)
 target_compile_features(sirius_shared INTERFACE cxx_std_23)
 # Installed static consumers use the public headers too. Keep this requirement

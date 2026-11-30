@@ -17,7 +17,7 @@
 #pragma once
 
 // CUDA managed memory for the hash-table state of large hash joins:
-// `sirius.memory.gpu.large_hash_join_in_managed_memory` (FlowCSD fork, setting (라)).
+// `sirius.memory.gpu.large_hash_join_in_managed_memory` (Espresso fork, setting (라)).
 //
 // With the option on, a hash join whose build side exceeds `max_build_hash_table_bytes` (the size
 // above which Sirius partitions the join) and that one hash table can serve runs unpartitioned, and
@@ -49,7 +49,7 @@
 // process runs one Sirius context, so the pool is process-wide and never destroyed: a buffer freed
 // during static destruction must still find it.
 
-#include "flowcsd/flowcsd_stats.hpp"
+#include "espresso/espresso_stats.hpp"
 #include "log/logging.hpp"
 #include "memory/managed_gpu_memory.hpp"
 #include "sirius_config.hpp"
@@ -388,7 +388,7 @@ class managed_hash_state_pool {
       live_bytes = _live_bytes;
       _live_count.store(_live_allocations.size(), std::memory_order_release);
     }
-    flowcsd::max_bytes(flowcsd::byte_counter::managed_hash_state_peak, live_bytes);
+    espresso::max_bytes(espresso::byte_counter::managed_hash_state_peak, live_bytes);
   }
 
   /// @brief Remove @p ptr from the live allocations.

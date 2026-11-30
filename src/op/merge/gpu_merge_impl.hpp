@@ -61,7 +61,7 @@ class gpu_merge_impl {
    * output unless @p output_resource is given.
    * @param output_resource Resource for the output table instead of the memory space's allocator:
    * the managed hash-state pool for the build of a hash join that keeps its hash-table state in
-   * managed memory (FlowCSD fork, setting (라)).
+   * managed memory (Espresso fork, setting (라)).
    *
    * @return The output data batch.
    */

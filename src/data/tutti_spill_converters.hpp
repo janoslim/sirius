@@ -16,9 +16,9 @@
 
 #pragma once
 
-// Direct GPU <-> NVMe spill for the FlowCSD study.
+// Direct GPU <-> NVMe spill for the Espresso study.
 //
-// With `sirius.flowcsd.direct_disk_spill` on, the downgrade executor sends idle GPU batches
+// With `sirius.espresso.direct_disk_spill` on, the downgrade executor sends idle GPU batches
 // straight to the DISK tier (no pinned HOST copy).  The converters registered here move the
 // batch buffers GPU -> NVMe with Tutti P2P writes into preallocated spill files (one directory
 // per Tutti mount, created by 05_prealloc_spill.sh) and read them back with Tutti reads when a
@@ -76,14 +76,14 @@ class tutti_spill_representation : public cucascade::disk_data_representation {
 };
 
 /**
- * @brief Route GPU <-> DISK spills through Tutti when the FlowCSD config asks for it.
+ * @brief Route GPU <-> DISK spills through Tutti when the Espresso config asks for it.
  *
  * Replaces the builtin GPU -> DISK converter with one that writes the batch into a spill-store
  * region through Tutti, and adds tutti_spill_representation -> GPU for the restore.  The builtin
  * DISK -> GPU converter stays for plain cuCascade disk files (HOST -> DISK spills): the registry
  * dispatches on the exact source type, so the two never collide.  No-op unless
- * flowcsd::config().direct_disk_spill is set and a Tutti runtime is configured, so
- * flowcsd::install_config must run before this.
+ * espresso::config().direct_disk_spill is set and a Tutti runtime is configured, so
+ * espresso::install_config must run before this.
  *
  * @param registry The converter registry to modify (builtin converters already registered, the
  *                 registry not yet published).

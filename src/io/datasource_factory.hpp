@@ -193,7 +193,7 @@ io_context_registry::factory_type make_uring_ioctx_factory(
 io_context_registry::factory_type make_rest_ioctx_factory(
   cucascade::memory::memory_reservation_manager& reservation_manager);
 
-/// Tutti backend for the local paths under @c flowcsd_config::tutti_path_prefixes
+/// Tutti backend for the local paths under @c espresso_config::tutti_path_prefixes
 /// (registered only with `backend: tutti`).  Takes no reservation manager: every
 /// byte is staged in the Tutti service's registered GPU slabs, never in host
 /// memory.  Returns a null ioctx when the Tutti service cannot be started.

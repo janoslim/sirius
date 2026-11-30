@@ -50,6 +50,7 @@ class dynamic_filter_snapshot;
 
 namespace sirius::scan_manager {
 class readahead_scan_manager;
+struct espresso_ki3_prefetch_slot;
 }  // namespace sirius::scan_manager
 
 namespace sirius::op::scan {
@@ -329,6 +330,8 @@ class scan_operator_input : public op::operator_data {
   /// which owns the definition. Zero means unknown; the scan memory estimate then keeps its
   /// conservative maximum-expansion bound.
   std::size_t conversion_destination_bytes{0};
+  /// Shared prefetch handoff slot populated by `espresso_ki3_prefetcher` when `$ESPRESSO_CSD_KI3=1`.
+  mutable std::shared_ptr<scan_manager::espresso_ki3_prefetch_slot> csd_prefetch;
 
  private:
   /// Stamps the pushdown_* fields and the unprofitable-selection latch from @p data when it is a

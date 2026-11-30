@@ -40,6 +40,8 @@
 
 namespace sirius::scan_manager {
 
+class espresso_ki3_prefetcher;
+
 struct databatch_provider {
   op::scan::pin_validation validation;
   op::scan::scan_contract_id contract_id = 0;
@@ -154,6 +156,8 @@ class load_balancing_scan_batch_coalescer {
     /// covers the filter-by-copy peak.
     bool row_filter_pending{false};
     op::scan::sirius_gpu_scan_operator* scan_op = nullptr;
+    std::shared_ptr<espresso_ki3_prefetcher> csd_prefetcher;
+    std::size_t csd_scan_order{0};
   };
 
   load_balancing_scan_batch_coalescer()                                           = default;
@@ -190,15 +194,12 @@ class load_balancing_scan_batch_coalescer {
     }
     return work;
   }
-  void close_all_slots() noexcept
+  void close_all_slots() noexcept;
+
+  [[nodiscard]] metadata_processing_state* find_slot(std::size_t op_id) noexcept
   {
-    for (auto const& [id, state] : _slots) {
-      try {
-        if (state->readahead) state->readahead->mark_operator_closed(state->op_id);
-      } catch (...) {
-      }
-      state->connector->close();
-    }
+    auto const it = _slots.find(op_id);
+    return it != _slots.end() ? it->second.get() : nullptr;
   }
   void use_cached_entries_for_pipeline(op::scan::sirius_gpu_scan_operator* scan_op,
                                        std::unique_ptr<databatch_provider> provider);

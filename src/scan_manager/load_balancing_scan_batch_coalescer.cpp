@@ -22,6 +22,7 @@
 #include "op/scan/iceberg_gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "pipeline/sirius_pipeline.hpp"
+#include "scan_manager/espresso_ki3_prefetcher.hpp"
 #include "scan_manager/readahead_scan_manager.hpp"
 #include "sirius_context.hpp"
 #include "transparent/read_view_registry.hpp"
@@ -51,9 +52,22 @@ load_balancing_scan_batch_coalescer::register_pipeline(
                                                            std::move(balancer),
                                                            std::move(readahead));
   _pipeline_order.push_back(uid);
+  state->scan_op = scan_op;
   auto state_ptr = state.get();
   _slots[uid]    = std::move(state);
   return state_ptr;
+}
+
+void load_balancing_scan_batch_coalescer::close_all_slots() noexcept
+{
+  for (auto const& [id, state] : _slots) {
+    try {
+      if (state->readahead) state->readahead->mark_operator_closed(state->op_id);
+      if (state->csd_prefetcher) state->csd_prefetcher->mark_source_closed(state->csd_scan_order);
+    } catch (...) {
+    }
+    state->connector->close();
+  }
 }
 
 namespace {
@@ -140,10 +154,17 @@ void load_balancing_scan_batch_coalescer::register_coordinator_source(
     return preparation_coordinator::publication{std::move(input), bytes, std::move(prepare)};
   };
   source.publish = [slot](preparation_coordinator::publication& publication) {
+    if (slot->csd_prefetcher) {
+      if (auto* scan_in = dynamic_cast<op::scan::scan_operator_input*>(publication.input.get());
+          scan_in && scan_in->has_scan_metadata()) {
+        slot->csd_prefetcher->register_split(slot->csd_scan_order, slot->scan_op, *scan_in);
+      }
+    }
     slot->connector->push_split_sized(std::move(publication.input), publication.bytes);
   };
   source.close = [slot] {
     if (slot->readahead) slot->readahead->mark_operator_closed(slot->op_id);
+    if (slot->csd_prefetcher) slot->csd_prefetcher->mark_source_closed(slot->csd_scan_order);
     slot->connector->close();
   };
   source.bind_consumption = [slot](std::function<void()> callback) {

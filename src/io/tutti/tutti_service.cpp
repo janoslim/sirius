@@ -28,7 +28,7 @@
 // synchronizes it and returns the slabs.  write() runs the same rounds the other
 // way: source -> slab copies first, then one Tutti WRITE per piece.
 //
-// With the FlowCSD event trace on (flowcsd::trace_enabled), each round adds
+// With the Espresso event trace on (espresso::trace_enabled), each round adds
 // sub-intervals to the caller's trace: a wait for a slab, the bridge's per-submit
 // stream wait / host submit / device (launch -> completion seen) phases, and the
 // staging copies, named per transfer kind (io.*, spill_w.*, spill_r.*).
@@ -39,8 +39,8 @@
 
 #if defined(SIRIUS_WITH_TUTTI)
 #include "cuda/device_copy_batch.hpp"
-#include "flowcsd/flowcsd_config.hpp"
-#include "flowcsd/flowcsd_stats.hpp"
+#include "espresso/espresso_config.hpp"
+#include "espresso/espresso_stats.hpp"
 #include "log/logging.hpp"
 #include "telemetry/nvtx.hpp"
 
@@ -105,15 +105,15 @@ void check_cuda(cudaError_t status, char const* operation)
 
 /// The trace sub-intervals of one kind of transfer.
 struct transfer_trace {
-  flowcsd::trace_category slab_wait;
-  flowcsd::trace_category stream_wait;
-  flowcsd::trace_category submit;
-  flowcsd::trace_category device;
-  flowcsd::trace_category copy;  ///< slab -> destination (reads) or source -> slab (writes)
+  espresso::trace_category slab_wait;
+  espresso::trace_category stream_wait;
+  espresso::trace_category submit;
+  espresso::trace_category device;
+  espresso::trace_category copy;  ///< slab -> destination (reads) or source -> slab (writes)
   char const* kind;              ///< label of its batches in Tutti's raw I/O records
 };
 
-using flowcsd::trace_category;
+using espresso::trace_category;
 constexpr transfer_trace kScanReadTrace{trace_category::io_slab_wait,
                                         trace_category::io_stream_wait,
                                         trace_category::io_submit,
@@ -383,10 +383,10 @@ staging_slab slab_pool::acquire(trace_category wait_category)
   std::unique_lock lock{_mutex};
   if (_slabs.empty()) {
     throw std::runtime_error("tutti_service: no " + _name +
-                             " staging slabs are configured (sirius.flowcsd)");
+                             " staging slabs are configured (sirius.espresso)");
   }
   if (_free.empty()) {
-    flowcsd::trace_scope const waiting{wait_category};
+    espresso::trace_scope const waiting{wait_category};
     _slab_released.wait(lock, [this] { return !_free.empty(); });
   }
   auto const slab = _free.back();
@@ -482,16 +482,16 @@ std::vector<bridge::io_request> nvme_requests(bridge::io_direction direction,
 // -- The service ------------------------------------------------------------
 
 /// Largest Tutti request: max_request_bytes in whole blocks, at most one slab.
-std::uint64_t piece_limit(flowcsd::flowcsd_config const& config, std::uint64_t block_bytes)
+std::uint64_t piece_limit(espresso::espresso_config const& config, std::uint64_t block_bytes)
 {
   if (config.staging_slab_bytes == 0 || config.staging_slab_bytes % block_bytes != 0) {
-    throw std::invalid_argument("sirius.flowcsd.staging_slab_bytes must be a positive multiple of " +
+    throw std::invalid_argument("sirius.espresso.staging_slab_bytes must be a positive multiple of " +
                                 std::to_string(block_bytes));
   }
   auto const piece_bytes = round_down(
     std::min<std::uint64_t>(config.max_request_bytes, config.staging_slab_bytes), block_bytes);
   if (piece_bytes == 0) {
-    throw std::invalid_argument("sirius.flowcsd.max_request_bytes must be at least " +
+    throw std::invalid_argument("sirius.espresso.max_request_bytes must be at least " +
                                 std::to_string(block_bytes));
   }
   return piece_bytes;
@@ -499,7 +499,7 @@ std::uint64_t piece_limit(flowcsd::flowcsd_config const& config, std::uint64_t b
 
 class bridge_tutti_service final : public tutti_service {
  public:
-  explicit bridge_tutti_service(flowcsd::flowcsd_config const& config)
+  explicit bridge_tutti_service(espresso::espresso_config const& config)
     : _bridge(config.tutti_runtime_config),
       _block_bytes(_bridge.block_bytes()),
       _piece_bytes(piece_limit(config, _block_bytes)),
@@ -517,8 +517,8 @@ class bridge_tutti_service final : public tutti_service {
     // Traced queries also get Tutti's raw per-command records (TUTTI_IO_TRACE=1),
     // written next to the JSONL when the query ends.  The service lives for the
     // rest of the process, so the writer may keep a reference to it.
-    if (flowcsd::trace_enabled() && bridge::runtime::io_trace_enabled()) {
-      flowcsd::add_trace_writer(
+    if (espresso::trace_enabled() && bridge::runtime::io_trace_enabled()) {
+      espresso::add_trace_writer(
         [this](std::string const& base, std::chrono::steady_clock::time_point query_start) {
           _bridge.write_io_trace(base,
                                  std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -541,7 +541,7 @@ class bridge_tutti_service final : public tutti_service {
     auto const opened = _bridge.open_file(path);
     _file_ids.emplace(path, opened.id);
     _files.emplace(opened.id,
-                   open_file_entry{path, opened.size_bytes, 1, flowcsd::tutti_device_index(path)});
+                   open_file_entry{path, opened.size_bytes, 1, espresso::tutti_device_index(path)});
     return opened.id;
   }
 
@@ -580,7 +580,7 @@ class bridge_tutti_service final : public tutti_service {
     if (pool == staging_pool::spill) { control_range.emplace("gsb::spill::control"); }
     auto const plan = plan_reads(reads, _block_bytes, _piece_bytes);
     auto const& names = pool == staging_pool::scan ? kScanReadTrace : kSpillReadTrace;
-    auto const dev    = flowcsd::trace_enabled() ? device_of(file_id) : -1;
+    auto const dev    = espresso::trace_enabled() ? device_of(file_id) : -1;
     rmm::cuda_set_device_raii const device{rmm::cuda_device_id{_bridge.accel_id()}};
     std::size_t next_piece = 0;
     std::size_t next_copy  = 0;
@@ -603,7 +603,7 @@ class bridge_tutti_service final : public tutti_service {
       }
 
       // Slabs -> destinations: only the requested bytes, not the block padding.
-      flowcsd::trace_scope copy_trace{names.copy};
+      espresso::trace_scope copy_trace{names.copy};
       std::optional<nvtx_scoped_range> restore_range;
       if (pool == staging_pool::spill) { restore_range.emplace("gsb::spill::restore"); }
       sirius::cuda::device_copy_batch copies;
@@ -634,7 +634,7 @@ class bridge_tutti_service final : public tutti_service {
     std::optional<nvtx_scoped_range> control_range;
     if (pool == staging_pool::spill) { control_range.emplace("gsb::spill::control"); }
     auto const plan = plan_writes(writes, _block_bytes, _piece_bytes);
-    auto const dev  = flowcsd::trace_enabled() ? device_of(file_id) : -1;
+    auto const dev  = espresso::trace_enabled() ? device_of(file_id) : -1;
     rmm::cuda_set_device_raii const device{rmm::cuda_device_id{_bridge.accel_id()}};
     std::size_t next_piece = 0;
     std::size_t next_copy  = 0;
@@ -647,7 +647,7 @@ class bridge_tutti_service final : public tutti_service {
       // Sources -> slabs.  Tutti's I/O kernels run on the bridge's own streams,
       // so the copies must be complete before the requests are submitted.
       {
-        flowcsd::trace_scope copy_trace{kSpillWriteTrace.copy};
+        espresso::trace_scope copy_trace{kSpillWriteTrace.copy};
         std::optional<nvtx_scoped_range> pack_range;
         if (pool == staging_pool::spill) { pack_range.emplace("gsb::spill::pack"); }
         sirius::cuda::device_copy_batch copies;
@@ -688,7 +688,7 @@ class bridge_tutti_service final : public tutti_service {
     std::string path;
     std::uint64_t size_bytes{0};
     std::size_t references{0};
-    std::int32_t device{-1};  ///< SSD index for the trace (flowcsd::tutti_device_index)
+    std::int32_t device{-1};  ///< SSD index for the trace (espresso::tutti_device_index)
   };
 
   slab_pool& slabs_for(staging_pool pool) noexcept
@@ -711,24 +711,24 @@ class bridge_tutti_service final : public tutti_service {
                        transfer_trace const& names,
                        std::int32_t dev)
   {
-    if (!flowcsd::trace_enabled()) {
+    if (!espresso::trace_enabled()) {
       _bridge.submit_and_wait(requests);
       return;
     }
     std::vector<bridge::submit_timing> timings;
     bridge::submit_trace const trace{&timings,
-                                     flowcsd::trace_category_name(names.stream_wait),
-                                     flowcsd::trace_category_name(names.submit),
-                                     flowcsd::trace_category_name(names.device),
+                                     espresso::trace_category_name(names.stream_wait),
+                                     espresso::trace_category_name(names.submit),
+                                     espresso::trace_category_name(names.device),
                                      names.kind};
     _bridge.submit_and_wait(requests, trace);
     for (auto const& timing : timings) {
-      flowcsd::trace_io const io{timing.bytes, dev, timing.requests};
+      espresso::trace_io const io{timing.bytes, dev, timing.requests};
       if (timing.waited_for_stream) {
-        flowcsd::record_trace(names.stream_wait, timing.stream_wait_begin, timing.submit_begin, io);
+        espresso::record_trace(names.stream_wait, timing.stream_wait_begin, timing.submit_begin, io);
       }
-      flowcsd::record_trace(names.submit, timing.submit_begin, timing.launched, io);
-      flowcsd::record_trace(names.device, timing.launched, timing.completed, io);
+      espresso::record_trace(names.submit, timing.submit_begin, timing.launched, io);
+      espresso::record_trace(names.device, timing.launched, timing.completed, io);
     }
   }
 
@@ -749,19 +749,19 @@ class bridge_tutti_service final : public tutti_service {
 
 bool tutti_service::configured() noexcept
 {
-  return !flowcsd::config().tutti_runtime_config.empty();
+  return !espresso::config().tutti_runtime_config.empty();
 }
 
 tutti_service& tutti_service::instance()
 {
   if (!configured()) {
-    throw std::runtime_error("tutti_service: sirius.flowcsd.tutti_runtime_config is not set");
+    throw std::runtime_error("tutti_service: sirius.espresso.tutti_runtime_config is not set");
   }
   // Built on first use, so a process that never reads a Tutti path never
   // connects to the daemon.  Being a function-local static it is destroyed at
   // exit, before the CUDA runtime it was built after, which returns the daemon
   // lease and the NVMe queues for the next process.
-  static bridge_tutti_service service{flowcsd::config()};
+  static bridge_tutti_service service{espresso::config()};
   return service;
 }
 

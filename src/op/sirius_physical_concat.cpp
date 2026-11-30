@@ -17,7 +17,7 @@
 #include "op/sirius_physical_concat.hpp"
 
 #include "data/data_batch_utils.hpp"
-#include "flowcsd/flowcsd_stats.hpp"
+#include "espresso/espresso_stats.hpp"
 #include "memory/managed_hash_join_memory.hpp"
 #include "op/merge/gpu_merge_impl.hpp"
 #include "op/sirius_physical_hash_join.hpp"
@@ -325,7 +325,7 @@ std::shared_ptr<cucascade::data_batch> sirius_physical_concat::fold_build_into_m
     get_cudf_table_view(batches[0]), memory::managed_memory_kind::placement, stream);
   auto const bytes   = managed->alloc_size();
   auto managed_batch = make_data_batch(std::move(managed), space, stream, batch_telemetry());
-  flowcsd::add_bytes(flowcsd::byte_counter::managed_build_copy, bytes);
+  espresso::add_bytes(espresso::byte_counter::managed_build_copy, bytes);
   return managed_batch;
 }
 

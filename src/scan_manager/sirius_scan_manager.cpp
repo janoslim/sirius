@@ -48,6 +48,7 @@
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "op/sirius_physical_concat.hpp"
+#include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_operator_type.hpp"
 #include "planner/late_mat_plan_pass.hpp"
@@ -1505,9 +1506,8 @@ struct csd_installed_ride {
 /// 6-partition join previously triggered 6 full Pass-2 NVMe scans of `lineitem`).
 constexpr std::uint64_t CSD_LATE_MAT_PROBE_CONCAT_BYTES = 2ULL << 30;
 
-/// Raise the probe-side `CONCAT` threshold feeding the first `HASH_JOIN` below @p port_input so
-/// post-join SmartSSD Pass 2 runs once across the coalesced surviving rowids instead of repeating
-/// once per upstream partition batch.
+/// Raise the probe-side `CONCAT` threshold on every `HASH_JOIN` along the probe spine below @p port_input so
+/// post-join SmartSSD Pass 2 runs once across the coalesced surviving rowids instead of repeating per partition batch.
 void coalesce_probe_concat_for_csd_port(op::sirius_physical_operator const* port_input)
 {
   for (auto const* node = port_input; node != nullptr;
@@ -1524,12 +1524,11 @@ void coalesce_probe_concat_for_csd_port(op::sirius_physical_operator const* port
                         CSD_LATE_MAT_PROBE_CONCAT_BYTES >> 20);
       }
     }
-    break;
   }
 }
 
 /// True when `root` (the opposite input subtree of a `HASH_JOIN`) applies a selective row filter or reduction
-/// (`FILTER`, `DYNAMIC_FILTER`, `TOP_N`/`LIMIT`, `SEMI`/`ANTI` join, or a `TABLE_SCAN` carrying a pushed-down row filter).
+/// (`FILTER`, `DYNAMIC_FILTER`, `TOP_N`/`LIMIT`, `SEMI`/`ANTI` join, or a `GPU_SCAN`/`TABLE_SCAN` carrying a row filter).
 bool csd_subtree_is_selective(op::sirius_physical_operator const* root)
 {
   if (root == nullptr) { return false; }
@@ -1541,6 +1540,7 @@ bool csd_subtree_is_selective(op::sirius_physical_operator const* root)
     case op::SiriusPhysicalOperatorType::LIMIT:
     case op::SiriusPhysicalOperatorType::STREAMING_LIMIT:
       return true;
+    case op::SiriusPhysicalOperatorType::GPU_SCAN:
     case op::SiriusPhysicalOperatorType::TABLE_SCAN:
       if (auto const* scan = dynamic_cast<op::scan::sirius_gpu_scan_operator const*>(root)) {
         return scan->get_ingestible().has_row_filter();
@@ -2063,6 +2063,34 @@ void sirius_scan_manager::prepare_for_query(
     }
   }
 
+  std::size_t num_parquet_gpu_scans = 0;
+  {
+    std::vector<std::string> preplan_csd_files;
+    for (auto const& scan_op : query.get_scan_operators()) {
+      if (scan_op->type != ::sirius::op::SiriusPhysicalOperatorType::GPU_SCAN) { continue; }
+      auto* op     = &scan_op->Cast<op::scan::sirius_gpu_scan_operator>();
+      auto* pq_ing = dynamic_cast<op::scan::parquet_gpu_ingestible*>(&op->get_ingestible());
+      if (pq_ing == nullptr) { continue; }
+      ++num_parquet_gpu_scans;
+      if (op::scan::csd_native_enabled()) {
+        if (auto const* parent = scan_op->get_parent_op();
+            parent != nullptr && parent->type == ::sirius::op::SiriusPhysicalOperatorType::FILTER) {
+          auto const& parent_filter = static_cast<op::sirius_physical_filter const&>(*parent);
+          if (parent_filter.expression) {
+            pq_ing->attach_csd_parent_filter_hints(*parent_filter.expression);
+          }
+        }
+      }
+      if (op::scan::csd_ki3_gpu_footer_enabled()) {
+        auto const paths = pq_ing->table_info().file_paths();
+        preplan_csd_files.insert(preplan_csd_files.end(), paths.begin(), paths.end());
+      }
+    }
+    if (op::scan::csd_ki3_gpu_footer_enabled() && num_parquet_gpu_scans > 1u && !preplan_csd_files.empty()) {
+      op::scan::csd_ki3_preplan_query_files(preplan_csd_files);
+    }
+  }
+
   std::vector<cached_assignment> cached_assignments;
   for (auto const& scan_op : query.get_scan_operators()) {
     if (scan_op->type != ::sirius::op::SiriusPhysicalOperatorType::GPU_SCAN) { continue; }
@@ -2117,7 +2145,12 @@ void sirius_scan_manager::prepare_for_query(
       }
     };
     try {
-      op->get_ingestible().ensure_metadata_prepared();
+      bool const skip_single_scan_csd_prep =
+        native == nullptr && dynamic_cast<op::scan::parquet_gpu_ingestible*>(&op->get_ingestible()) != nullptr &&
+        num_parquet_gpu_scans <= 1u;
+      if (!skip_single_scan_csd_prep) {
+        op->get_ingestible().ensure_metadata_prepared();
+      }
     } catch (...) {
       // Pause with the checkpoint key held after metadata preparation fails, so tests can
       // observe FORCE CHECKPOINT waiting before cleanup and replay.
@@ -2437,7 +2470,7 @@ void sirius_scan_manager::prepare_for_query(
       }
     }
     std::vector<csd_rider_candidate> csd_candidates;
-    if (op::scan::csd_fpga_enabled() || disk_parquet_scans >= 2u) {
+    if (disk_parquet_scans >= 2u) {
       for (auto const& scan_entry : state->scans) {
         if (!std::holds_alternative<query_scan_manager_state::disk_scan>(scan_entry.source)) { continue; }
         auto* pq_ing = dynamic_cast<op::scan::parquet_gpu_ingestible*>(&scan_entry.op->get_ingestible());

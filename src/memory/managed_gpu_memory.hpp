@@ -16,7 +16,7 @@
 
 #pragma once
 
-// CUDA managed memory for the GPU memory space: `sirius.memory.gpu.managed_memory` (FlowCSD fork).
+// CUDA managed memory for the GPU memory space: `sirius.memory.gpu.managed_memory` (Espresso fork).
 //
 // With the option on, the GPU memory space allocates from the device's default managed memory
 // pool instead of a device memory pool.  The space can then be sized past the GPU
@@ -26,7 +26,7 @@
 // plain device memory pool per device instead (gds_read_buffer_resource).
 //
 // Header-only so the option adds no source file to the build.  One process runs one Sirius
-// context (as for the process-wide flowcsd knobs), so those device pools are process-wide: created
+// context (as for the process-wide espresso knobs), so those device pools are process-wide: created
 // with the device's managed GPU memory space and kept until the process exits.
 
 #include <rmm/cuda_device.hpp>

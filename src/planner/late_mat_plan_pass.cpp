@@ -799,7 +799,8 @@ std::optional<group_key_extension> plan_group_key_extension(
 
 planned_deferral plan_deferral(sirius_physical_operator& scan,
                                late_mat::defer_policy const& policy,
-                               bool csd_post_join)
+                               bool csd_post_join,
+                               std::span<std::size_t const> excluded_positions)
 {
   // No env gate here: like the rest of the pass this only reports, and the one
   // caller that acts on it is gated. Keeping the analysis ungated is also what
@@ -815,6 +816,10 @@ planned_deferral plan_deferral(sirius_physical_operator& scan,
   std::vector<column_lifetime> weighable;
   weighable.reserve(lifetimes.size());
   for (auto const& life : lifetimes) {
+    if (std::find(excluded_positions.begin(), excluded_positions.end(), life.scan_output_position) !=
+        excluded_positions.end()) {
+      continue;
+    }
     if (life.nullified_on_ride) {
       ++planned.nullable_columns_skipped;
       continue;

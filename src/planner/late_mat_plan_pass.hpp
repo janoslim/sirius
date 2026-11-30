@@ -45,6 +45,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace sirius::op {
@@ -317,8 +318,9 @@ struct planned_deferral {
 /// and WHERE they land, and the caller — which is the only code that knows
 /// whether this scan's rows are addressable at all — completes the pair.
 [[nodiscard]] planned_deferral plan_deferral(op::sirius_physical_operator& scan,
-                                             late_mat::defer_policy const& policy = {},
-                                             bool csd_post_join                   = false);
+                                             late_mat::defer_policy const& policy            = {},
+                                             bool csd_post_join                              = false,
+                                             std::span<std::size_t const> excluded_positions = {});
 
 /// Rewrite each @p sites cast below @p port into the bare reference it is
 /// equivalent to (the reference specialization restores narrow carriers too,

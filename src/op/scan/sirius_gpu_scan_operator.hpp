@@ -27,6 +27,7 @@
 
 // standard library
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <mutex>
@@ -193,6 +194,26 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
   // immutable resident witness was already admitted for this input.
   void validate_input(scan_operator_input const& input, bool admit_resident) const;
 
+  /// Stage A (background SmartSSD scan producer): execute hardware scan + compact-tile evacuation without GPU unpack.
+  [[nodiscard]] std::unique_ptr<struct csd_ingestible_staged_split> stage_csd_prefetch_split(
+    scan_info const& metadata,
+    bool allow_device_tier,
+    std::optional<rmm::device_async_resource_ref> device_tier_mr = std::nullopt);
+
+  /// Background Stage-B pre-unpack: overlap compact-tile GPU unpack on a dedicated non-blocking stream behind `GPU SQL`.
+  [[nodiscard]] std::size_t preunpack_csd_prefetch_split(
+    struct csd_ingestible_staged_split& staged,
+    cucascade::memory::memory_space const& mem_space,
+    ::cuda::stream_ref unpack_stream);
+
+  /// Stage B (worker-side just-in-time GPU unpack): consume pre-unpacked `cudf::table` or unpack compact-tile slab
+  /// onto `worker_stream`, release prefetcher budget immediately, and run post-filter/projection and normalization.
+  [[nodiscard]] std::unique_ptr<cudf::table> finish_csd_prefetch_split(
+    std::unique_ptr<struct csd_ingestible_staged_split> staged,
+    cucascade::memory::memory_space const& mem_space,
+    ::cuda::stream_ref worker_stream,
+    std::function<void()> on_slab_released);
+
   scan_manager::split_connector& get_split_connector();
 
   /// Shared handle to the connector, for components (e.g. the memory
@@ -231,6 +252,35 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
   mutable std::mutex _emitted_mutex;
   std::size_t _emitted_bytes{0};
   std::size_t _emitted_rows{0};
+};
+
+/// Deferred harvest token for post-unpack GPU SQL kernels (`post_filter_and_project`, `substitute_deferred_columns`,
+/// `normalize_physical_schema`) launched inside `sirius_gpu_scan_operator::execute` and harvested right after
+/// `gpu_pipeline_task`'s existing `stream.sync()` (`0` extra CUDA stream synchronizations).
+struct pending_scan_sql_gpu_span {
+  bool active = false;
+  int slot    = -1;
+  std::chrono::steady_clock::time_point host_t0{};
+
+  pending_scan_sql_gpu_span() = default;
+  pending_scan_sql_gpu_span(pending_scan_sql_gpu_span const&)            = delete;
+  pending_scan_sql_gpu_span& operator=(pending_scan_sql_gpu_span const&) = delete;
+  ~pending_scan_sql_gpu_span() noexcept { abort(); }
+
+  void finish_after_sync();
+  void abort() noexcept;
+};
+
+/// Bind `span` as the current worker thread's post-scan SQL GPU span receiver for the duration of one `GPU_SCAN` task.
+class scoped_scan_sql_gpu_span_binding {
+ public:
+  explicit scoped_scan_sql_gpu_span_binding(pending_scan_sql_gpu_span& span) noexcept;
+  scoped_scan_sql_gpu_span_binding(scoped_scan_sql_gpu_span_binding const&)            = delete;
+  scoped_scan_sql_gpu_span_binding& operator=(scoped_scan_sql_gpu_span_binding const&) = delete;
+  ~scoped_scan_sql_gpu_span_binding() noexcept;
+
+ private:
+  pending_scan_sql_gpu_span* _prev = nullptr;
 };
 
 }  // namespace sirius::op::scan

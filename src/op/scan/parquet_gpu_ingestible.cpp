@@ -518,27 +518,27 @@ class parquet_batch_coalescer : public batch_coalescer {
       auto const prospective_peak = _plan->has_user_virtual_columns() && prospective_runs > 1
                                       ? memory::saturating_mul(prospective_working, std::size_t{2})
                                       : prospective_working;
-      // Align KI3 splits strictly to multiples of 8 row groups (`prev_runs >= 16 && (prev_runs % 8) == 0`) so all 8
-      // SmartSSDs receive equal work (>= 2 RGs/card) while capping per-split output near Sirius's ~256 MiB batch size
-      // (avoiding 880 MB oversized splits that trigger multi-GB downgrade spills on Q17/Q21; cross-split tickets in
-      // `csd_gpu_runtime.cu` keep the SmartSSD pipeline 100% full across split boundaries with zero drain).
+      // Uniform 8-drive aligned split cap (~256 MiB output, 16..32 RGs) shared identically by SmartSSD KI3
+      // (`csd_ki3_enabled()`) and the Control #1 GDS run (`ESPRESSO_SIRIUS_GDS_CONTROL=1`) with no selective inflation.
+      static bool const gds_control_aligned = [] {
+        char const* env = std::getenv("ESPRESSO_SIRIUS_GDS_CONTROL");
+        return env != nullptr && std::string_view(env) == "1";
+      }();
+      bool const use_aligned_8ssd_splits = csd_ki3_enabled() || gds_control_aligned;
       bool const byte_cap_hit =
-        !csd_ki3_enabled() && (!_slices.empty() || !cur_rgs.empty()) && _cap > 0 && prospective_peak > _cap;
+        !use_aligned_8ssd_splits && (!_slices.empty() || !cur_rgs.empty()) && _cap > 0 && prospective_peak > _cap;
       bool const row_cap_hit = (!_slices.empty() || !cur_rgs.empty()) &&
                                _acc_rows + cur_rows + rg.num_rows > cudf_max_rows;
-      // Named KI3 split-coalescing thresholds: soft caps target Sirius's ~256 MiB operator batch size at an 8-SSD
-      // stripe boundary (`prev_runs >= 16` and `% 8 == 0`, >= 2 row groups/card), while hard caps bound BAR4/BAR1
-      // staging and Spill headroom even when a single wide row group jumps past the soft cap.
-      constexpr std::size_t kKi3CardsPerStripe         = 8u;
-      constexpr std::size_t kKi3MinAlignedRuns         = 16u;
-      constexpr std::size_t kKi3SoftMaxRuns            = 32u;
-      constexpr std::size_t kKi3SoftMaxCompBytes       = 320ULL << 20;
-      constexpr std::size_t kKi3SoftMaxOutputBytes     = 256ULL << 20;
+      constexpr std::size_t kKi3CardsPerStripe          = 8u;
+      constexpr std::size_t kKi3MinAlignedRuns          = 16u;
+      constexpr std::size_t kKi3SoftMaxRuns             = 32u;
+      constexpr std::size_t kKi3SoftMaxCompBytes        = 320ULL << 20;
+      constexpr std::size_t kKi3SoftMaxOutputBytes      = 256ULL << 20;
       constexpr std::size_t kKi3SoftMaxVirtualWorkBytes = 512ULL << 20;
-      constexpr std::size_t kKi3HardMaxRuns            = 64u;
-      constexpr std::size_t kKi3HardMaxCompBytes       = 640ULL << 20;
-      constexpr std::size_t kKi3HardMaxOutputBytes     = 768ULL << 20;
-      constexpr std::size_t kKi3HardMaxPeakBytes       = 1792ULL << 20;
+      constexpr std::size_t kKi3HardMaxRuns             = 64u;
+      constexpr std::size_t kKi3HardMaxCompBytes        = 640ULL << 20;
+      constexpr std::size_t kKi3HardMaxOutputBytes      = 768ULL << 20;
+      constexpr std::size_t kKi3HardMaxPeakBytes        = 1792ULL << 20;
       std::size_t const prev_runs = memory::saturating_add(_acc_run_count, cur_rgs.size());
       bool const ki3_soft_hit =
         prospective_runs > kKi3SoftMaxRuns || prospective_comp > kKi3SoftMaxCompBytes ||
@@ -548,7 +548,7 @@ class parquet_batch_coalescer : public batch_coalescer {
         prospective_runs > kKi3HardMaxRuns || prospective_comp > kKi3HardMaxCompBytes ||
         prospective_output > kKi3HardMaxOutputBytes || prospective_peak > kKi3HardMaxPeakBytes;
       bool const ki3_cap_hit =
-        csd_ki3_enabled() && prev_runs > 0u &&
+        use_aligned_8ssd_splits && prev_runs > 0u &&
         (ki3_hard_hit || (ki3_soft_hit && prev_runs >= kKi3MinAlignedRuns && (prev_runs % kKi3CardsPerStripe) == 0u));
       if (byte_cap_hit || row_cap_hit || ki3_cap_hit) {
         seal_file();
@@ -949,6 +949,99 @@ parquet_gpu_ingestible::parquet_gpu_ingestible(std::unique_ptr<parquet_ingestibl
                                             _virtual_types),
         answerable_positions);
     }
+
+    // Extract static (non-dynamic) `OPTIONAL_FILTER` conjuncts (e.g., `Q02` `p_type IN (...)`, `Q16` `p_type`/`p_size`)
+    // bound in P-space (`bind.names[primary_idx]`) so native SmartSSD scans push them to hardware comparators even when
+    // DuckDB omits optional-only columns from `projection_ids`.
+    {
+      std::vector<duckdb::unique_ptr<duckdb::Expression>> opt_conjuncts;
+      std::function<void(duckdb::Expression const&, std::vector<duckdb::unique_ptr<duckdb::Expression>>&)> unwrap_opt =
+        [&](duckdb::Expression const& expr, std::vector<duckdb::unique_ptr<duckdb::Expression>>& out) {
+          if (duckdb::ExpressionFilter::IsRootOptionalExpression(expr)) {
+            if (auto child = duckdb::ExpressionFilter::GetOptionalFilterChild(expr)) { unwrap_opt(*child, out); }
+            return;
+          }
+          if (expr.GetExpressionClass() == duckdb::ExpressionClass::BOUND_CONJUNCTION &&
+              expr.GetExpressionType() == duckdb::ExpressionType::CONJUNCTION_AND) {
+            for (auto const& ch : expr.Cast<duckdb::BoundConjunctionExpression>().GetChildren()) {
+              if (ch) { unwrap_opt(*ch, out); }
+            }
+            return;
+          }
+          out.push_back(expr.Copy());
+        };
+
+      for (auto const& entry : *bind.table_filters) {
+        auto const col_idx = entry.GetIndex().GetIndex();
+        if (col_idx >= bind.column_ids.size()) { continue; }
+        auto const p_idx = static_cast<std::size_t>(bind.column_ids[col_idx].GetPrimaryIndex());
+        if (duckdb::IsVirtualColumn(p_idx) || _virtual_types.contains(p_idx) ||
+            _plan->partition_primary_indices.count(p_idx) > 0 || p_idx >= bind.returned_types.size() ||
+            p_idx >= bind.names.size()) {
+          continue;
+        }
+        auto const& ef = duckdb::ExpressionFilter::GetExpressionFilter(entry.Filter(), "optional scan filter");
+        if (!duckdb::ExpressionFilter::IsOptionalFilter(ef) ||
+            duckdb::ExpressionFilter::GetOptionalDynamicFilterData(ef) != nullptr || !ef.expr) {
+          continue;
+        }
+        auto col_ref = duckdb::make_uniq<duckdb::BoundReferenceExpression>(
+          sirius::to_duckdb(bind.returned_types[p_idx]), static_cast<duckdb::idx_t>(p_idx));
+        std::vector<duckdb::unique_ptr<duckdb::Expression>> leaves;
+        unwrap_opt(*ef.expr, leaves);
+        for (auto& leaf : leaves) {
+          duckdb::ExpressionFilter::ReplaceExpressionRecursive(leaf, *col_ref);
+          if (sirius::ast::from_duckdb(*leaf) != nullptr) { opt_conjuncts.push_back(std::move(leaf)); }
+        }
+      }
+
+      for (auto const& mc_entry : bind.table_filters->GetMultiColumnFilters()) {
+        auto const& ef = duckdb::ExpressionFilter::GetExpressionFilter(*mc_entry, "optional multi-col filter");
+        if (!duckdb::ExpressionFilter::IsOptionalFilter(ef) ||
+            duckdb::ExpressionFilter::GetOptionalDynamicFilterData(ef) != nullptr || !ef.expr) {
+          continue;
+        }
+        std::vector<duckdb::unique_ptr<duckdb::Expression>> leaves;
+        unwrap_opt(*ef.expr, leaves);
+        for (auto& leaf : leaves) {
+          bool valid = true;
+          std::function<void(duckdb::Expression&)> remap_p = [&](duckdb::Expression& node) {
+            if (!valid) { return; }
+            if (node.GetExpressionClass() == duckdb::ExpressionClass::BOUND_REF) {
+              auto& ref = node.Cast<duckdb::BoundReferenceExpression>();
+              if (ref.Index() >= ef.column_indexes.size()) {
+                valid = false;
+                return;
+              }
+              auto const s_idx = ef.column_indexes[ref.Index()].GetIndex();
+              if (s_idx >= bind.column_ids.size()) {
+                valid = false;
+                return;
+              }
+              auto const p_idx = static_cast<std::size_t>(bind.column_ids[s_idx].GetPrimaryIndex());
+              if (duckdb::IsVirtualColumn(p_idx) || _virtual_types.contains(p_idx) ||
+                  _plan->partition_primary_indices.count(p_idx) > 0 || p_idx >= bind.names.size()) {
+                valid = false;
+                return;
+              }
+              ref.IndexMutable() = static_cast<duckdb::idx_t>(p_idx);
+            }
+            duckdb::ExpressionIterator::EnumerateChildren(
+              node, [&](duckdb::unique_ptr<duckdb::Expression>& ch) { remap_p(*ch); });
+          };
+          remap_p(*leaf);
+          if (valid && sirius::ast::from_duckdb(*leaf) != nullptr) { opt_conjuncts.push_back(std::move(leaf)); }
+        }
+      }
+
+      if (opt_conjuncts.size() == 1u) {
+        _optional_primary_filter_expression = std::shared_ptr<duckdb::Expression>(std::move(opt_conjuncts.front()));
+      } else if (opt_conjuncts.size() > 1u) {
+        auto conj = duckdb::make_uniq<duckdb::BoundConjunctionExpression>(duckdb::ExpressionType::CONJUNCTION_AND);
+        for (auto& c : opt_conjuncts) { conj->GetChildrenMutable().push_back(std::move(c)); }
+        _optional_primary_filter_expression = std::shared_ptr<duckdb::Expression>(std::move(conj));
+      }
+    }
   }
 
   // Shared reader options — column projection only. set_filter is never applied
@@ -1060,6 +1153,11 @@ void parquet_gpu_ingestible::ensure_metadata_prepared()
     std::uint64_t total_rows = 0;
     for (auto const r : file_rows) { total_rows += r; }
     _csd_total_table_rows = total_rows;
+    if (csd_native_enabled() && !_csd_file_metadatas.empty() && _csd_file_metadatas.front()) {
+      if (auto* spec = ensure_native_csd_filter_prepared()) {
+        csd_precompile_native_filter_from_footer(*_csd_file_metadatas.front(), collect_csd_null_predicates(), *spec);
+      }
+    }
   });
 }
 
@@ -1083,7 +1181,12 @@ void parquet_gpu_ingestible::prepare_csd_dropin_origin_metadata()
       std::uint64_t total_rows = 0;
       for (auto const& f : footers) { total_rows += f.num_rows; }
       _csd_total_table_rows = total_rows;
-      if (!footers.empty()) { _csd_original_schemas.push_back(footers.front().raw_schema); }
+      if (!footers.empty()) {
+        std::uint32_t flen = footers.front().footer_byte_len;
+        auto raw_schema    = footers.front().raw_schema;
+        detail::resolve_parquet_footer_len_and_schema(_file_paths.front(), flen, raw_schema);
+        _csd_original_schemas.push_back(std::move(raw_schema));
+      }
       return;
     }
 
@@ -1300,6 +1403,521 @@ bool parquet_gpu_ingestible::filter_is_ast_pushdown_complete() const
   return translator.translate_expression_with_names(*sirius_ast, name_resolver).has_value();
 }
 
+struct parquet_gpu_ingestible::csd_cached_native_filter_state {
+  std::optional<gpu_expression_translator::translated_expression> cudf_ast;
+  std::optional<gpu_expression_translator::translated_expression> optional_ast;
+  csd_native_filter_spec spec;
+};
+
+namespace {
+
+/// Dedicated non-blocking CUDA stream used once per scan when lowering literal scalars into cuDF AST nodes.
+::cuda::stream_ref native_ast_translate_stream()
+{
+  static cudaStream_t const s = [] {
+    cudaStream_t raw{};
+    if (cudaStreamCreateWithFlags(&raw, cudaStreamNonBlocking) != cudaSuccess) {
+      throw std::runtime_error("[parquet_gpu_ingestible] cudaStreamCreateWithFlags failed");
+    }
+    return raw;
+  }();
+  return ::cuda::stream_ref{s};
+}
+
+sirius::ast::node const* peel_ast_casts(sirius::ast::node const* n) noexcept
+{
+  while (n != nullptr) {
+    if (auto const* c = std::get_if<sirius::ast::cast>(&n->v)) {
+      n = c->child.get();
+    } else {
+      break;
+    }
+  }
+  return n;
+}
+
+std::optional<std::string> extract_ast_string_literal(sirius::ast::node const* n)
+{
+  n = peel_ast_casts(n);
+  if (n == nullptr) { return std::nullopt; }
+  if (auto const* c = std::get_if<sirius::ast::constant>(&n->v)) {
+    if (auto const* s = std::get_if<std::string>(&c->payload)) { return *s; }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::int64_t> extract_ast_int64_literal(sirius::ast::node const* n) noexcept
+{
+  n = peel_ast_casts(n);
+  if (n == nullptr) { return std::nullopt; }
+  auto const* c = std::get_if<sirius::ast::constant>(&n->v);
+  if (c == nullptr) { return std::nullopt; }
+  return std::visit(
+    [](auto const& v) -> std::optional<std::int64_t> {
+      using T = std::decay_t<decltype(v)>;
+      if constexpr (std::is_same_v<T, std::int8_t> || std::is_same_v<T, std::int16_t> ||
+                    std::is_same_v<T, std::int32_t> || std::is_same_v<T, std::int64_t> ||
+                    std::is_same_v<T, std::uint8_t> || std::is_same_v<T, std::uint16_t> ||
+                    std::is_same_v<T, std::uint32_t>) {
+        return static_cast<std::int64_t>(v);
+      } else if constexpr (std::is_same_v<T, std::uint64_t>) {
+        if (v <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+          return static_cast<std::int64_t>(v);
+        }
+        return std::nullopt;
+      } else {
+        return std::nullopt;
+      }
+    },
+    c->payload);
+}
+
+std::optional<std::size_t> extract_ast_ref_index(sirius::ast::node const* n) noexcept
+{
+  n = peel_ast_casts(n);
+  if (n == nullptr) { return std::nullopt; }
+  if (auto const* r = std::get_if<sirius::ast::reference>(&n->v)) {
+    return static_cast<std::size_t>(r->column_index);
+  }
+  return std::nullopt;
+}
+
+/// Match `substring(col, 1, prefix_len)` (`1 <= prefix_len <= 16`) and return `(col_idx, prefix_len)`.
+std::optional<std::pair<std::size_t, std::size_t>> match_ast_substring_prefix1(sirius::ast::node const* n) noexcept
+{
+  n = peel_ast_casts(n);
+  if (n == nullptr) { return std::nullopt; }
+  auto const* fn = std::get_if<sirius::ast::function_call>(&n->v);
+  if (fn == nullptr || fn->function() != sirius::function_id::substring || fn->arguments().size() != 3u) {
+    return std::nullopt;
+  }
+  auto const col_idx = extract_ast_ref_index(fn->arguments()[0].get());
+  auto const start   = extract_ast_int64_literal(fn->arguments()[1].get());
+  auto const len     = extract_ast_int64_literal(fn->arguments()[2].get());
+  if (!col_idx.has_value() || !start.has_value() || !len.has_value() || *start != 1 || *len < 1 || *len > 16) {
+    return std::nullopt;
+  }
+  return std::pair<std::size_t, std::size_t>{*col_idx, static_cast<std::size_t>(*len)};
+}
+
+/// True when `(lo_str, hi_str)` forms DuckDB's exact prefix-LIKE rewrite `col >= P AND col < P_next` (`Q20` `forest%`).
+bool is_exact_prefix_range_pair(std::string const& lo_str, std::string const& hi_str) noexcept
+{
+  if (lo_str.empty() || lo_str.size() != hi_str.size() || lo_str.find('%') != std::string::npos) { return false; }
+  std::size_t const last = lo_str.size() - 1u;
+  for (std::size_t i = 0; i < last; ++i) {
+    if (lo_str[i] != hi_str[i]) { return false; }
+  }
+  auto const lo_b = static_cast<std::uint8_t>(lo_str[last]);
+  auto const hi_b = static_cast<std::uint8_t>(hi_str[last]);
+  return lo_b < 0xFFu && hi_b == static_cast<std::uint8_t>(lo_b + 1u);
+}
+
+/// Try to compile one Sirius AST conjunct (`LIKE`, `NOT LIKE`, `CONTAINS`, `PREFIX`, `SUFFIX`, `IN`, or
+/// `substring(col, 1, k) [NOT] IN (...)`) into a 4-interval 398-bit SmartSSD `fsc_string_matcher` program.
+template <typename ColNameFn, typename IsVarcharFn>
+std::optional<csd_native_string_predicate> try_compile_ast_string_conjunct(
+  sirius::ast::node const& raw_expr,
+  ColNameFn&& resolve_col_name,
+  IsVarcharFn&& is_varchar_col)
+{
+  bool outer_negate         = false;
+  sirius::ast::node const* e = &raw_expr;
+  while (e != nullptr) {
+    if (auto const* u = std::get_if<sirius::ast::unary_op>(&e->v);
+        u != nullptr && u->op == sirius::ast::unary_op::kind::op_not && u->child != nullptr) {
+      outer_negate = !outer_negate;
+      e            = u->child.get();
+    } else {
+      break;
+    }
+  }
+  if (e == nullptr) { return std::nullopt; }
+
+  if (auto const* fn = std::get_if<sirius::ast::function_call>(&e->v)) {
+    if (fn->arguments().size() != 2u) { return std::nullopt; }
+    auto const col_idx = extract_ast_ref_index(fn->arguments()[0].get());
+    auto const pat     = extract_ast_string_literal(fn->arguments()[1].get());
+    if (!col_idx.has_value() || !pat.has_value() || !is_varchar_col(*col_idx)) { return std::nullopt; }
+    auto const col_name = resolve_col_name(*col_idx);
+    if (!col_name.has_value()) { return std::nullopt; }
+
+    using enum sirius::function_id;
+    std::optional<std::vector<::espresso::csd::Interval>> ivs;
+    switch (fn->function()) {
+      case like: ivs = detail::try_compile_csd_like_intervals(*pat, outer_negate); break;
+      case not_like: ivs = detail::try_compile_csd_like_intervals(*pat, !outer_negate); break;
+      case contains:
+        if (pat->find_first_of("%_") == std::string::npos) {
+          ivs = detail::try_compile_csd_like_intervals("%" + *pat + "%", outer_negate);
+        }
+        break;
+      case prefix: {
+        std::vector<std::string> const one{*pat};
+        ivs = detail::try_compile_csd_any_of_intervals(one, true, false, outer_negate);
+        break;
+      }
+      case suffix:
+        if (pat->find_first_of("%_") == std::string::npos) {
+          ivs = detail::try_compile_csd_like_intervals("%" + *pat, outer_negate);
+        }
+        break;
+      default: break;
+    }
+    if (!ivs.has_value()) { return std::nullopt; }
+    return csd_native_string_predicate{*col_name, std::move(*ivs)};
+  }
+
+  if (auto const* inl = std::get_if<sirius::ast::in_list>(&e->v)) {
+    if (!inl->probe || inl->values.empty()) { return std::nullopt; }
+    std::optional<std::size_t> col_idx = extract_ast_ref_index(inl->probe.get());
+    std::optional<std::size_t> req_len;
+    bool anchored_end = true;
+    if (!col_idx.has_value()) {
+      if (auto const sub = match_ast_substring_prefix1(inl->probe.get()); sub.has_value()) {
+        col_idx      = sub->first;
+        req_len      = sub->second;
+        anchored_end = false;
+      }
+    }
+    if (!col_idx.has_value() || !is_varchar_col(*col_idx)) { return std::nullopt; }
+    auto const col_name = resolve_col_name(*col_idx);
+    if (!col_name.has_value()) { return std::nullopt; }
+
+    std::vector<std::string> lits;
+    lits.reserve(inl->values.size());
+    for (auto const& val : inl->values) {
+      auto const s = extract_ast_string_literal(val.get());
+      if (!s.has_value() || (req_len.has_value() && s->size() != *req_len)) { return std::nullopt; }
+      lits.push_back(*s);
+    }
+    auto ivs = detail::try_compile_csd_any_of_intervals(lits, true, anchored_end, inl->negated != outer_negate);
+    if (!ivs.has_value()) { return std::nullopt; }
+    return csd_native_string_predicate{*col_name, std::move(*ivs)};
+  }
+
+  if (auto const* cmp = std::get_if<sirius::ast::comparison>(&e->v)) {
+    if (cmp->op != sirius::comparison_type::equal && cmp->op != sirius::comparison_type::not_equal) {
+      return std::nullopt;
+    }
+    auto try_sides = [&](sirius::ast::node const* lhs,
+                         sirius::ast::node const* rhs) -> std::optional<csd_native_string_predicate> {
+      auto const lit = extract_ast_string_literal(rhs);
+      if (!lit.has_value()) { return std::nullopt; }
+      std::optional<std::size_t> col_idx = extract_ast_ref_index(lhs);
+      bool anchored_end                  = true;
+      if (!col_idx.has_value()) {
+        if (auto const sub = match_ast_substring_prefix1(lhs); sub.has_value() && lit->size() == sub->second) {
+          col_idx      = sub->first;
+          anchored_end = false;
+        }
+      }
+      if (!col_idx.has_value() || !is_varchar_col(*col_idx)) { return std::nullopt; }
+      auto const col_name = resolve_col_name(*col_idx);
+      if (!col_name.has_value()) { return std::nullopt; }
+      std::vector<std::string> const one{*lit};
+      bool const neg = (cmp->op == sirius::comparison_type::not_equal) != outer_negate;
+      auto ivs       = detail::try_compile_csd_any_of_intervals(one, true, anchored_end, neg);
+      if (!ivs.has_value()) { return std::nullopt; }
+      return csd_native_string_predicate{*col_name, std::move(*ivs)};
+    };
+    if (auto p = try_sides(cmp->left.get(), cmp->right.get())) { return p; }
+    if (auto p = try_sides(cmp->right.get(), cmp->left.get())) { return p; }
+  }
+  return std::nullopt;
+}
+
+/// Extract `(col_idx, is_ge_lower, str_lit)` from a `col >= 'forest'` or `col < 'foresu'` comparison on a VARCHAR column.
+template <typename IsVarcharFn>
+std::optional<std::tuple<std::size_t, bool, std::string>> match_varchar_prefix_bound(
+  sirius::ast::node const& n,
+  IsVarcharFn&& is_varchar_col)
+{
+  auto const* cmp = std::get_if<sirius::ast::comparison>(&n.v);
+  if (cmp == nullptr) { return std::nullopt; }
+  if (auto const col = extract_ast_ref_index(cmp->left.get()); col.has_value() && is_varchar_col(*col)) {
+    if (auto const lit = extract_ast_string_literal(cmp->right.get()); lit.has_value()) {
+      if (cmp->op == sirius::comparison_type::ge) { return std::tuple{*col, true, *lit}; }
+      if (cmp->op == sirius::comparison_type::lt) { return std::tuple{*col, false, *lit}; }
+    }
+  }
+  if (auto const col = extract_ast_ref_index(cmp->right.get()); col.has_value() && is_varchar_col(*col)) {
+    if (auto const lit = extract_ast_string_literal(cmp->left.get()); lit.has_value()) {
+      if (cmp->op == sirius::comparison_type::le) { return std::tuple{*col, true, *lit}; }
+      if (cmp->op == sirius::comparison_type::gt) { return std::tuple{*col, false, *lit}; }
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+void parquet_gpu_ingestible::attach_csd_parent_filter_hints(sirius::ast::node const& filter_expr)
+{
+  if (!detail::csd_string_matcher_is_enabled() || !_plan || _plan->output_layout.empty()) { return; }
+
+  std::vector<sirius::ast::node const*> conjs;
+  std::function<void(sirius::ast::node const&)> flatten = [&](sirius::ast::node const& n) {
+    if (auto const* c = std::get_if<sirius::ast::conjunction>(&n.v);
+        c != nullptr && c->op == sirius::ast::conjunction::kind::op_and) {
+      for (auto const& ch : c->children) {
+        if (ch) { flatten(*ch); }
+      }
+      return;
+    }
+    conjs.push_back(&n);
+  };
+  flatten(filter_expr);
+
+  auto out_col_name = [this](std::size_t out_pos) -> std::optional<std::string> {
+    if (out_pos >= _plan->output_layout.size()) { return std::nullopt; }
+    auto const& ent = _plan->output_layout[out_pos];
+    if (ent.source != scan_plan::output_entry::DATA || ent.idx >= _plan->data_columns.size()) {
+      return std::nullopt;
+    }
+    return _plan->data_columns[ent.idx].name;
+  };
+  auto out_col_varchar = [this](std::size_t out_pos) -> bool {
+    if (out_pos >= _plan->output_layout.size()) { return false; }
+    auto const& ent = _plan->output_layout[out_pos];
+    if (ent.source != scan_plan::output_entry::DATA || ent.idx >= _plan->data_columns.size()) { return false; }
+    auto const p_idx = _plan->data_columns[ent.idx].primary_idx;
+    return p_idx < _info->returned_types.size() && _info->returned_types[p_idx].id() == sirius::type_id::VARCHAR;
+  };
+  auto add_hint = [this](csd_native_string_predicate&& pred) {
+    for (auto const& cur : _parent_filter_string_hints) {
+      if (cur.column_name == pred.column_name) { return false; }
+    }
+    _parent_filter_string_hints.push_back(std::move(pred));
+    return true;
+  };
+
+  std::vector<bool> used(conjs.size(), false);
+  for (std::size_t i = 0; i < conjs.size(); ++i) {
+    if (used[i]) { continue; }
+    auto const b_i = match_varchar_prefix_bound(*conjs[i], out_col_varchar);
+    if (!b_i.has_value() || !std::get<1>(*b_i)) { continue; }
+    for (std::size_t j = 0; j < conjs.size(); ++j) {
+      if (i == j || used[j]) { continue; }
+      auto const b_j = match_varchar_prefix_bound(*conjs[j], out_col_varchar);
+      if (!b_j.has_value() || std::get<1>(*b_j) || std::get<0>(*b_j) != std::get<0>(*b_i)) { continue; }
+      if (!is_exact_prefix_range_pair(std::get<2>(*b_i), std::get<2>(*b_j))) { continue; }
+      auto const cname = out_col_name(std::get<0>(*b_i));
+      std::vector<std::string> const one{std::get<2>(*b_i)};
+      auto ivs = detail::try_compile_csd_any_of_intervals(one, true, false, false);
+      if (cname.has_value() && ivs.has_value() && add_hint({*cname, std::move(*ivs)})) {
+        used[i] = true;
+        used[j] = true;
+      }
+      break;
+    }
+  }
+  for (std::size_t i = 0; i < conjs.size(); ++i) {
+    if (used[i]) { continue; }
+    if (auto sp = try_compile_ast_string_conjunct(*conjs[i], out_col_name, out_col_varchar)) {
+      add_hint(std::move(*sp));
+    }
+  }
+}
+
+std::vector<csd_ki3_null_predicate> parquet_gpu_ingestible::collect_csd_null_predicates() const
+{
+  std::vector<csd_ki3_null_predicate> null_preds;
+  for (auto const& pred : _null_prune_predicates) {
+    auto const batch_index = static_cast<std::size_t>(pred.batch_index);
+    if (batch_index >= _plan->data_columns.size()) { continue; }
+    auto const primary_idx = _plan->data_columns[batch_index].primary_idx;
+    if (primary_idx >= _info->returned_types.size()) { continue; }
+    auto const& column_type = _info->returned_types[primary_idx];
+    if (column_type.id() == sirius::type_id::LIST || column_type.id() == sirius::type_id::ARRAY ||
+        column_type.id() == sirius::type_id::STRUCT) {
+      continue;
+    }
+    null_preds.push_back({_plan->batch_column_name(pred.batch_index), pred.expects_null});
+  }
+  return null_preds;
+}
+
+csd_native_filter_spec* parquet_gpu_ingestible::ensure_native_csd_filter_prepared()
+{
+  std::call_once(_csd_native_filter_once, [this] {
+    auto state = std::make_shared<csd_cached_native_filter_state>();
+    state->spec.non_cudf_conjuncts_complete = !_has_virtual_filter && _null_prune_predicates.empty();
+
+    auto has_str_col = [&](std::string_view col) noexcept {
+      return std::any_of(state->spec.string_predicates.begin(),
+                         state->spec.string_predicates.end(),
+                         [&](auto const& p) { return p.column_name == col; });
+    };
+    auto flatten_duckdb_and = [](duckdb::Expression const& root) {
+      std::vector<duckdb::Expression const*> out;
+      std::function<void(duckdb::Expression const&)> walk = [&](duckdb::Expression const& e) {
+        if (e.GetExpressionClass() == duckdb::ExpressionClass::BOUND_CONJUNCTION &&
+            e.GetExpressionType() == duckdb::ExpressionType::CONJUNCTION_AND) {
+          for (auto const& ch : e.Cast<duckdb::BoundConjunctionExpression>().GetChildren()) {
+            if (ch) { walk(*ch); }
+          }
+          return;
+        }
+        out.push_back(&e);
+      };
+      walk(root);
+      return out;
+    };
+
+    auto const stream = native_ast_translate_stream();
+    auto const mr     = cudf::get_current_device_resource_ref();
+    bool const sm_on  = detail::csd_string_matcher_is_enabled();
+
+    // 1. Lower required scan conjuncts (`_duckdb_filter_expression`, bound in M-space `_plan->data_columns`).
+    if (_duckdb_filter_expression) {
+      auto batch_col_name = [this](std::size_t idx) -> std::optional<std::string> {
+        if (idx >= _plan->data_columns.size()) { return std::nullopt; }
+        return _plan->data_columns[idx].name;
+      };
+      auto batch_col_varchar = [this](std::size_t idx) -> bool {
+        if (idx >= _plan->data_columns.size()) { return false; }
+        auto const p_idx = _plan->data_columns[idx].primary_idx;
+        return p_idx < _info->returned_types.size() && _info->returned_types[p_idx].id() == sirius::type_id::VARCHAR;
+      };
+      auto batch_resolver = [this](duckdb::idx_t idx) -> std::string { return _plan->batch_column_name(idx); };
+
+      auto const d_conjs = flatten_duckdb_and(*_duckdb_filter_expression);
+      std::vector<std::unique_ptr<sirius::ast::node>> s_conjs(d_conjs.size());
+      std::vector<bool> handled(d_conjs.size(), false);
+      for (std::size_t i = 0; i < d_conjs.size(); ++i) {
+        s_conjs[i] = sirius::ast::from_duckdb(*d_conjs[i]);
+        if (!s_conjs[i]) {
+          state->spec.non_cudf_conjuncts_complete = false;
+          handled[i]                              = true;
+        }
+      }
+
+      if (sm_on) {
+        for (std::size_t i = 0; i < s_conjs.size(); ++i) {
+          if (handled[i]) { continue; }
+          auto const b_i = match_varchar_prefix_bound(*s_conjs[i], batch_col_varchar);
+          if (!b_i.has_value() || !std::get<1>(*b_i)) { continue; }
+          for (std::size_t j = 0; j < s_conjs.size(); ++j) {
+            if (i == j || handled[j]) { continue; }
+            auto const b_j = match_varchar_prefix_bound(*s_conjs[j], batch_col_varchar);
+            if (!b_j.has_value() || std::get<1>(*b_j) || std::get<0>(*b_j) != std::get<0>(*b_i)) { continue; }
+            if (!is_exact_prefix_range_pair(std::get<2>(*b_i), std::get<2>(*b_j))) { continue; }
+            auto const cname = batch_col_name(std::get<0>(*b_i));
+            std::vector<std::string> const one{std::get<2>(*b_i)};
+            auto ivs = detail::try_compile_csd_any_of_intervals(one, true, false, false);
+            if (cname.has_value() && ivs.has_value() && !has_str_col(*cname)) {
+              state->spec.string_predicates.push_back({*cname, std::move(*ivs)});
+              handled[i] = true;
+              handled[j] = true;
+            }
+            break;
+          }
+        }
+        for (std::size_t i = 0; i < s_conjs.size(); ++i) {
+          if (handled[i]) { continue; }
+          if (auto sp = try_compile_ast_string_conjunct(*s_conjs[i], batch_col_name, batch_col_varchar);
+              sp.has_value() && !has_str_col(sp->column_name)) {
+            state->spec.string_predicates.push_back(std::move(*sp));
+            handled[i] = true;
+          }
+        }
+      }
+
+      gpu_expression_translator probe_tr(stream, mr);
+      std::vector<std::unique_ptr<sirius::ast::node>> cudf_nodes;
+      for (std::size_t i = 0; i < s_conjs.size(); ++i) {
+        if (handled[i]) { continue; }
+        if (probe_tr.translate_expression_with_names(*s_conjs[i], batch_resolver).has_value()) {
+          cudf_nodes.push_back(std::move(s_conjs[i]));
+        } else {
+          state->spec.non_cudf_conjuncts_complete = false;
+        }
+      }
+      if (!cudf_nodes.empty()) {
+        std::unique_ptr<sirius::ast::node> combined;
+        if (cudf_nodes.size() == 1u) {
+          combined = std::move(cudf_nodes.front());
+        } else {
+          combined = std::make_unique<sirius::ast::node>(
+            sirius::ast::conjunction{sirius::ast::conjunction::kind::op_and, std::move(cudf_nodes)});
+        }
+        gpu_expression_translator final_tr(stream, mr);
+        state->cudf_ast = final_tr.translate_expression_with_names(*combined, batch_resolver);
+        if (state->cudf_ast.has_value()) {
+          state->spec.cudf_filter = &state->cudf_ast->back();
+        } else {
+          state->spec.non_cudf_conjuncts_complete = false;
+        }
+      }
+    }
+
+    // 2. Lower static optional table filters (`_optional_primary_filter_expression`, bound in P-space `bind.names`).
+    if (_optional_primary_filter_expression) {
+      auto prim_col_name = [this](std::size_t p_idx) -> std::optional<std::string> {
+        if (p_idx >= _info->names.size()) { return std::nullopt; }
+        return _info->names[p_idx];
+      };
+      auto prim_col_varchar = [this](std::size_t p_idx) -> bool {
+        return p_idx < _info->returned_types.size() && _info->returned_types[p_idx].id() == sirius::type_id::VARCHAR;
+      };
+      auto prim_resolver = [this](duckdb::idx_t p_idx) -> std::string { return _info->names.at(p_idx); };
+
+      auto const opt_d = flatten_duckdb_and(*_optional_primary_filter_expression);
+      gpu_expression_translator probe_tr(stream, mr);
+      std::vector<std::unique_ptr<sirius::ast::node>> opt_cudf_nodes;
+      for (auto const* dc : opt_d) {
+        auto sc = sirius::ast::from_duckdb(*dc);
+        if (!sc) { continue; }
+        if (sm_on) {
+          if (auto sp = try_compile_ast_string_conjunct(*sc, prim_col_name, prim_col_varchar);
+              sp.has_value() && !has_str_col(sp->column_name)) {
+            state->spec.string_predicates.push_back(std::move(*sp));
+            continue;
+          }
+        }
+        if (probe_tr.translate_expression_with_names(*sc, prim_resolver).has_value()) {
+          opt_cudf_nodes.push_back(std::move(sc));
+        }
+      }
+      if (!opt_cudf_nodes.empty()) {
+        std::unique_ptr<sirius::ast::node> combined;
+        if (opt_cudf_nodes.size() == 1u) {
+          combined = std::move(opt_cudf_nodes.front());
+        } else {
+          combined = std::make_unique<sirius::ast::node>(
+            sirius::ast::conjunction{sirius::ast::conjunction::kind::op_and, std::move(opt_cudf_nodes)});
+        }
+        gpu_expression_translator opt_tr(stream, mr);
+        state->optional_ast = opt_tr.translate_expression_with_names(*combined, prim_resolver);
+        if (state->optional_ast.has_value()) {
+          state->spec.optional_cudf_filter = &state->optional_ast->back();
+        }
+      }
+    }
+
+    // 3. Append safe parent `FILTER` string hints (`Q22` `substring(c_phone, 1, 2) IN (...)`).
+    if (sm_on) {
+      for (auto const& hint : _parent_filter_string_hints) {
+        if (!has_str_col(hint.column_name)) { state->spec.string_predicates.push_back(hint); }
+      }
+    }
+
+    cudaStreamSynchronize(stream.get());
+    _csd_native_filter_state = std::move(state);
+  });
+  return _csd_native_filter_state ? &_csd_native_filter_state->spec : nullptr;
+}
+
+bool parquet_gpu_ingestible::native_csd_needs_residual() const noexcept
+{
+  if (_csd_native_filter_state && _csd_native_filter_state->spec.has_precompiled_fpga_plan) {
+    return _csd_native_filter_state->spec.precompiled_needs_residual;
+  }
+  return _has_virtual_filter || !_null_prune_predicates.empty() ||
+         (_csd_native_filter_state && !_csd_native_filter_state->spec.non_cudf_conjuncts_complete);
+}
+
 std::shared_ptr<late_mat::csd_table_origin const> parquet_gpu_ingestible::build_csd_table_origin() const
 {
   if (_file_paths.empty()) { return nullptr; }
@@ -1317,7 +1935,8 @@ std::shared_ptr<late_mat::csd_table_origin const> parquet_gpu_ingestible::build_
   }
   auto const table_name =
     std::filesystem::path(_file_paths.front()).parent_path().filename().string();
-  if (csd_fpga_enabled() && csd_is_gpu_string_filter_scan(table_name)) {
+  bool const needs_residual = csd_native_enabled() && native_csd_needs_residual();
+  if (csd_fpga_enabled() && needs_residual) {
     return nullptr;
   }
   if (!csd_fpga_enabled() && !filter_is_ast_pushdown_complete()) {
@@ -1404,7 +2023,8 @@ void parquet_gpu_ingestible::ensure_ki3_files_planned()
 
       auto const table_name =
         std::filesystem::path(_file_paths.front()).parent_path().filename().string();
-      bool const gpu_string_filter = csd_is_gpu_string_filter_scan(table_name);
+      csd_native_filter_spec* native_spec = csd_native_enabled() ? ensure_native_csd_filter_prepared() : nullptr;
+      bool const gpu_string_filter = csd_native_enabled() && native_csd_needs_residual();
       std::vector<std::string> target_cols;
       if (gpu_string_filter || _plan->output_layout.empty()) {
         target_cols = _plan->data_column_names();
@@ -1417,21 +2037,8 @@ void parquet_gpu_ingestible::ensure_ki3_files_planned()
         }
       }
 
-      std::vector<csd_ki3_null_predicate> null_preds;
-      for (auto const& pred : _null_prune_predicates) {
-        auto const batch_index = static_cast<std::size_t>(pred.batch_index);
-        if (batch_index >= _plan->data_columns.size()) { continue; }
-        auto const primary_idx = _plan->data_columns[batch_index].primary_idx;
-        if (primary_idx >= _info->returned_types.size()) { continue; }
-        auto const& column_type = _info->returned_types[primary_idx];
-        if (column_type.id() == sirius::type_id::LIST || column_type.id() == sirius::type_id::ARRAY ||
-            column_type.id() == sirius::type_id::STRUCT) {
-          continue;
-        }
-        null_preds.push_back({_plan->batch_column_name(pred.batch_index), pred.expects_null});
-      }
-
-      auto planned           = csd_ki3_plan_table_files(_file_paths, target_cols, null_preds);
+      auto const null_preds = collect_csd_null_predicates();
+      auto planned          = csd_ki3_plan_table_files(_file_paths, target_cols, null_preds, native_spec);
       std::size_t const nfiles = planned.size();
       _ki3_planned_files.resize(nfiles);
       _csd_file_metadatas.resize(nfiles);
@@ -2231,7 +2838,12 @@ filtered_table parquet_gpu_ingestible::materialize_metadata_to_table(
     }
     auto const table_name =
       std::filesystem::path(split.rg_slices.front().file_path).parent_path().filename().string();
-    bool const gpu_string_filter = csd_is_gpu_string_filter_scan(table_name);
+    csd_native_filter_spec* native_spec = csd_native_enabled() ? ensure_native_csd_filter_prepared() : nullptr;
+    if (native_spec != nullptr && !native_spec->has_precompiled_fpga_plan && !sources.empty() &&
+        sources.front().metadata) {
+      csd_precompile_native_filter_from_footer(*sources.front().metadata, collect_csd_null_predicates(), *native_spec);
+    }
+    bool gpu_string_filter = csd_native_enabled() && native_csd_needs_residual();
 
     std::vector<std::string> target_cols;
     if (gpu_string_filter) {
@@ -2244,8 +2856,15 @@ filtered_table parquet_gpu_ingestible::materialize_metadata_to_table(
         }
       }
     }
-    auto table = materialize_csd_fpga(
-      sources, target_cols, stream, mr_ref, gpu_string_filter ? nullptr : _csd_deferred_output);
+    bool split_needs_residual = false;
+    auto table = materialize_csd_fpga(sources,
+                                      target_cols,
+                                      stream,
+                                      mr_ref,
+                                      gpu_string_filter ? nullptr : _csd_deferred_output,
+                                      native_spec,
+                                      &split_needs_residual);
+    gpu_string_filter = gpu_string_filter || split_needs_residual;
     if (!all_slices_pruned) {
       for (auto const& slice : split.rg_slices) {
         if (_info->profiles->counters) {
@@ -2652,8 +3271,13 @@ std::unique_ptr<csd_ingestible_staged_split> parquet_gpu_ingestible::stage_csd_k
     }
   }
 
-  auto const table_name       = std::filesystem::path(split.rg_slices.front().file_path).parent_path().filename().string();
-  out->gpu_string_filter      = csd_is_gpu_string_filter_scan(table_name);
+  auto const table_name = std::filesystem::path(split.rg_slices.front().file_path).parent_path().filename().string();
+  csd_native_filter_spec* native_spec = csd_native_enabled() ? ensure_native_csd_filter_prepared() : nullptr;
+  if (native_spec != nullptr && !native_spec->has_precompiled_fpga_plan && !sources.empty() &&
+      sources.front().metadata) {
+    csd_precompile_native_filter_from_footer(*sources.front().metadata, collect_csd_null_predicates(), *native_spec);
+  }
+  out->gpu_string_filter = csd_native_enabled() && native_csd_needs_residual();
   ::espresso::csd::GpuStageAEvacOptions evac_opts{};
   evac_opts.allow_device_tier = allow_device_tier;
   evac_opts.device_tier_mr    = device_tier_mr;
@@ -2669,8 +3293,12 @@ std::unique_ptr<csd_ingestible_staged_split> parquet_gpu_ingestible::stage_csd_k
       }
     }
   }
-  out->fpga_staged = stage_csd_fpga_ki3(
-    std::move(sources), std::move(target_cols), out->gpu_string_filter ? nullptr : _csd_deferred_output, evac_opts);
+  out->fpga_staged = stage_csd_fpga_ki3(std::move(sources),
+                                        std::move(target_cols),
+                                        out->gpu_string_filter ? nullptr : _csd_deferred_output,
+                                        evac_opts,
+                                        native_spec);
+  out->gpu_string_filter = out->gpu_string_filter || out->fpga_staged.needs_residual_gpu_filter;
   return out;
 }
 
@@ -2693,6 +3321,29 @@ op::scan::filtered_table parquet_gpu_ingestible::unpack_staged_csd_ki3_split(
   auto const state = staged->gpu_string_filter ? op::scan::filter_state::UNFILTERED
                                                : op::scan::filter_state::ROW_FILTERED_AND_PROJECTED;
   return op::scan::filtered_table{owning_table_view{std::move(table)}, state};
+}
+
+std::size_t parquet_gpu_ingestible::preunpack_staged_csd_ki3_split(
+  csd_ingestible_staged_split& staged,
+  cucascade::memory::memory_space const& mem_space,
+  ::cuda::stream_ref unpack_stream)
+{
+  rmm::device_async_resource_ref mr_ref(mem_space.get_default_allocator());
+  auto table = unpack_csd_fpga_ki3(std::move(staged.fpga_staged), unpack_stream, mr_ref);
+  // Synchronize the producer's dedicated non-blocking stream before returning so:
+  //   1. the compact-tile slab has been fully consumed before its memory is returned to the prefetcher pool, and
+  //   2. every `cudf::table` buffer is visible on any downstream SQL worker stream without cross-stream races.
+  unpack_stream.sync();
+  std::size_t const table_bytes = table ? table->alloc_size() : 0u;
+  if (!staged.all_slices_pruned && _info->profiles->counters) {
+    for (auto const& path : staged.slice_paths) {
+      _info->profiles->counters->parquet_phase(path, false);
+    }
+  }
+  auto const state = staged.gpu_string_filter ? op::scan::filter_state::UNFILTERED
+                                              : op::scan::filter_state::ROW_FILTERED_AND_PROJECTED;
+  staged.preunpacked.emplace(owning_table_view{std::move(table)}, state);
+  return table_bytes;
 }
 
 }  // namespace sirius::op::scan

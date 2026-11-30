@@ -19,7 +19,7 @@
 #include "config.hpp"
 #include "cudf/cudf_utils.hpp"
 #include "data/data_batch_utils.hpp"
-#include "flowcsd/flowcsd_stats.hpp"
+#include "espresso/espresso_stats.hpp"
 #include "log/logging.hpp"
 #include "memory/managed_hash_join_memory.hpp"
 #include "memory/size_arithmetic.hpp"
@@ -535,9 +535,9 @@ void sirius_physical_partition::apply_partition_strategy(
     install(_sibling_partition_op->Cast<sirius_physical_partition>());
   }
   // One count per consumer: the build and probe siblings share these partitions.
-  flowcsd::add_count(flowcsd::event_counter::hash_partitions,
+  espresso::add_count(espresso::event_counter::hash_partitions,
                      static_cast<std::uint64_t>(strategy.num_partitions));
-  SIRIUS_LOG_INFO("[flowcsd] partition id {} latched {} partitions (build_probe={}, broadcast={})",
+  SIRIUS_LOG_INFO("[espresso] partition id {} latched {} partitions (build_probe={}, broadcast={})",
                   this->get_operator_id(),
                   strategy.num_partitions,
                   strategy.build_probe,
@@ -842,7 +842,7 @@ void sirius_physical_partition::keep_late_build_batch_in_managed_memory(
   // set_data frees the device copy, which the copy must have finished reading.
   stream.sync();
   mutable_batch.set_data(std::move(managed));
-  flowcsd::add_bytes(flowcsd::byte_counter::managed_build_copy, managed_bytes);
+  espresso::add_bytes(espresso::byte_counter::managed_build_copy, managed_bytes);
 }
 
 bool sirius_physical_partition::late_build_batch_goes_to_managed_memory(
@@ -858,7 +858,7 @@ bool sirius_physical_partition::late_build_batch_goes_to_managed_memory(
     if (_arrived_build_bytes <= join.max_build_hash_table_bytes()) { return false; }
     _late_build_moves = late_build_moves::moving;
     SIRIUS_LOG_INFO(
-      "[flowcsd] partition id {} build passed max_build_hash_table_bytes {} at {} rows, {} bytes: "
+      "[espresso] partition id {} build passed max_build_hash_table_bytes {} at {} rows, {} bytes: "
       "build batches from this one on move into host-resident managed memory while the build can "
       "be one cuDF table",
       this->get_operator_id(),
@@ -876,7 +876,7 @@ bool sirius_physical_partition::late_build_batch_goes_to_managed_memory(
   if (_arrived_build_rows > MAX_CUDF_TABLE_ROWS) {
     _late_build_moves = late_build_moves::stopped;
     SIRIUS_LOG_INFO(
-      "[flowcsd] partition id {} stops moving build batches into managed memory: {} rows, {} bytes "
+      "[espresso] partition id {} stops moving build batches into managed memory: {} rows, {} bytes "
       "arrived, over one cuDF table ({} rows); the {} bytes moved stay in managed memory ({})",
       this->get_operator_id(),
       _arrived_build_rows,
@@ -917,7 +917,7 @@ bool sirius_physical_partition::projected_build_exceeds_one_table()
     projected_rows);
   bool const too_long = projected_rows > MAX_CUDF_TABLE_ROWS;
   SIRIUS_LOG_INFO(
-    "[flowcsd] partition id {} {} with {} rows, {} bytes arrived and {} bytes moved into managed "
+    "[espresso] partition id {} {} with {} rows, {} bytes arrived and {} bytes moved into managed "
     "memory; {}",
     this->get_operator_id(),
     _build_row_projection,

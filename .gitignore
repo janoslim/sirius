@@ -29,9 +29,9 @@ cufile.log
 *result.csv
 *output.txt
 *.tsv
-# pixi environments
-.pixi/*
-!.pixi/config.toml
+# pixi environments and local install prefixes
+.pixi/
+install/
 # Generated nightly environment
 envs/
 compile_commands.json
@@ -72,3 +72,4 @@ plans/
 # Core dumps (debugging concurrency crashes writes these into the repo root)
 core
 core.*
+.pixi

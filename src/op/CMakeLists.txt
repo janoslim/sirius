@@ -28,6 +28,7 @@ target_sources(
           scan/gpu_ingestible.cpp
           scan/parquet_gpu_ingestible.cpp
           scan/parquet_materialize.cpp
+          scan/csd_parquet_materialize.cpp
           scan/duckdb_native_gpu_ingestible.cpp
           scan/table_scan/bound_read_view.cpp
           scan/table_scan/parquet_physical_profile.cpp
@@ -76,6 +77,5 @@ target_sources(
           sirius_physical_ungrouped_aggregate.cpp
           sirius_physical_union.cpp
           partition/crc32_partition_hash.cu
-          scan/csd_fpga_assemble.cu
           scan/equality_delete_mask.cu
           scan/page_survival.cu)

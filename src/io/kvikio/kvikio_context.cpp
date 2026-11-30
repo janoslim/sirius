@@ -16,7 +16,7 @@
 
 #include "io/kvikio/kvikio_context.hpp"
 
-#include "flowcsd/flowcsd_stats.hpp"
+#include "espresso/espresso_stats.hpp"
 
 #include <kvikio/defaults.hpp>
 #include <kvikio/remote_handle.hpp>
@@ -190,11 +190,11 @@ size_t kvikio_context::host_read_io(const io_object& obj, size_t offset, size_t 
 {
   // read_at dispatches on the destination pointer type, so the same call serves
   // host and device buffers; here it is always host memory.
-  flowcsd::timed_scope const io_scope{flowcsd::time_category::nvme_read};
+  espresso::timed_scope const io_scope{espresso::time_category::nvme_read};
   auto const completed = as_kvikio(obj).read_at(dst, size, offset);
-  flowcsd::add_bytes(flowcsd::byte_counter::metadata_read, completed);
-  flowcsd::add_bytes(flowcsd::byte_counter::nvme_read_issued, completed);
-  flowcsd::add_count(flowcsd::event_counter::io_requests, 1);
+  espresso::add_bytes(espresso::byte_counter::metadata_read, completed);
+  espresso::add_bytes(espresso::byte_counter::nvme_read_issued, completed);
+  espresso::add_count(espresso::event_counter::io_requests, 1);
   return completed;
 }
 
@@ -204,7 +204,7 @@ exec::semi_future<size_t> kvikio_context::mixed_readv_async_io(
   // make_semi_future_with invokes eagerly. Local device slices are dispatched
   // in parallel across KvikIO's thread pool via FileHandle::pread.
   return exec::make_semi_future_with([&obj, slices = std::move(slices)]() mutable -> size_t {
-    flowcsd::timed_scope const io_scope{flowcsd::time_category::nvme_read};
+    espresso::timed_scope const io_scope{espresso::time_category::nvme_read};
     auto const& object = as_kvikio(obj);
     auto const* local  = dynamic_cast<kvikio_io_object const*>(&object);
     std::size_t total  = 0;
@@ -271,9 +271,9 @@ exec::semi_future<size_t> kvikio_context::mixed_readv_async_io(
         if (slice.is_contiguous()) {
           auto* host = std::get<std::uint8_t*>(slice.h_buffer.buffer);
           completed  = object.read_at(host, bytes, slice.offset());
-          flowcsd::add_bytes(flowcsd::byte_counter::metadata_read, completed);
-          flowcsd::add_bytes(flowcsd::byte_counter::nvme_read_issued, completed);
-          flowcsd::add_count(flowcsd::event_counter::io_requests, 1);
+          espresso::add_bytes(espresso::byte_counter::metadata_read, completed);
+          espresso::add_bytes(espresso::byte_counter::nvme_read_issued, completed);
+          espresso::add_count(espresso::event_counter::io_requests, 1);
 
           if (completed == bytes && slice.has_device_request()) {
             int device_id = slice.d_buffer.device_id;
@@ -304,8 +304,8 @@ exec::semi_future<size_t> kvikio_context::mixed_readv_async_io(
             throw std::runtime_error(cudaGetErrorString(sync_status));
           }
           completed = object.read_at(slice.d_buffer.data, bytes, slice.offset());
-          flowcsd::add_bytes(flowcsd::byte_counter::nvme_read_issued, completed);
-          flowcsd::add_count(flowcsd::event_counter::io_requests, 1);
+          espresso::add_bytes(espresso::byte_counter::nvme_read_issued, completed);
+          espresso::add_count(espresso::event_counter::io_requests, 1);
         } else {
           throw std::invalid_argument("prepared slice has no destination");
         }
@@ -349,8 +349,8 @@ exec::semi_future<size_t> kvikio_context::mixed_readv_async_io(
         if (completed != pending.expected_bytes) {
           throw std::runtime_error("kvikio_context: short read");
         }
-        flowcsd::add_bytes(flowcsd::byte_counter::nvme_read_issued, completed);
-        flowcsd::add_count(flowcsd::event_counter::io_requests, 1);
+        espresso::add_bytes(espresso::byte_counter::nvme_read_issued, completed);
+        espresso::add_count(espresso::event_counter::io_requests, 1);
         total += completed;
         if (slice.on_complete != nullptr) {
           (*slice.on_complete)(slice.h_buffer.fragments(), true);

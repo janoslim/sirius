@@ -31,6 +31,7 @@
 #include "pin_table.hpp"
 #include "pipeline/completion_handler.hpp"
 #include "scan_manager/config.hpp"
+#include "scan_manager/espresso_ki3_prefetcher.hpp"
 #include "scan_manager/duckdb_mvcc_metadata.hpp"
 #include "scan_manager/insert_delta_job.hpp"
 #include "scan_manager/load_balancing_scan_batch_coalescer.hpp"
@@ -1006,6 +1007,7 @@ class sirius_scan_manager {
     //! down first in drain(): it holds shared_ptrs to the operators' connectors and must
     //! not convert batches while the rest of the state is torn down).
     std::unique_ptr<memory_prefetcher> prefetcher;
+    std::shared_ptr<espresso_ki3_prefetcher> csd_prefetcher;
 
     //! This query's scope for every scan task it puts on the SHARED pool. Declared last so
     //! it is destroyed first after drain(), while the coalescer and providers remain alive.

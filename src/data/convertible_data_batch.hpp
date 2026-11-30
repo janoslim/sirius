@@ -19,7 +19,7 @@
 #include "data/convertible_data.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "data/spill_chunked_converters.hpp"
-#include "flowcsd/flowcsd_stats.hpp"
+#include "espresso/espresso_stats.hpp"
 #include "log/logging.hpp"
 #include "telemetry/nvtx.hpp"
 
@@ -90,7 +90,7 @@ class convertible_data_batch : public convertible_data {
     sirius::memory::sirius_memory_reservation_manager& res_mgr,
     bool blocking) override
   {
-    // FlowCSD: whether this candidate already held the batch's only reference (its repository
+    // Espresso: whether this candidate already held the batch's only reference (its repository
     // dropped it after the downgrade snapshot); logged below when such a batch is converted.
     bool const orphan_at_start = _batch.use_count() == 1;
     std::optional<cucascade::mutable_data_batch> mut_opt;
@@ -147,10 +147,10 @@ class convertible_data_batch : public convertible_data {
         case cucascade::memory::Tier::HOST: {
           // The downgrade chose the HOST tier: this is a spill. control covers the whole move
           // (incl. freeing the GPU copy); the chunked converter marks its pack and write phases
-          // inside it, the same purpose names as the SSD spill path. The FlowCSD spill_write
+          // inside it, the same purpose names as the SSD spill path. The Espresso spill_write
           // timer covers the same move, as it covers convert_gpu_to_tutti_spill for DISK.
           nvtx_scoped_range const control_range{"gsb::spill::control"};
-          flowcsd::timed_scope const spill_timer{flowcsd::time_category::spill_write};
+          espresso::timed_scope const spill_timer{espresso::time_category::spill_write};
           spill::host_spill_scope const host_spill;
           mut.convert_to<cucascade::host_data_representation>(
             converter_registry, *reservation, stream);
@@ -163,11 +163,11 @@ class convertible_data_batch : public convertible_data {
         default: continue;
       }
 
-      // FlowCSD: two references left (this candidate and `mut`) means no repository or task holds
+      // Espresso: two references left (this candidate and `mut`) means no repository or task holds
       // the batch any more, so the conversion was wasted: the batch is freed with the candidate.
       if (_batch.use_count() == 2) {
         SIRIUS_LOG_INFO(
-          "[flowcsd] downgraded batch {} ({} B) that no repository holds (orphan before convert: {})",
+          "[espresso] downgraded batch {} ({} B) that no repository holds (orphan before convert: {})",
           _batch->get_batch_id(),
           data_size,
           orphan_at_start);

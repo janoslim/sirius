@@ -17,7 +17,8 @@
 #include "pipeline/gpu_pipeline_task.hpp"
 
 #include "cudf/cudf_utils.hpp"
-#include "flowcsd/flowcsd_stats.hpp"
+#include "espresso/csd_gpu_runtime.hpp"
+#include "espresso/espresso_stats.hpp"
 #include "helper/cuda_launch_error.hpp"
 #include "late_mat/port_materialize.hpp"
 #include "log/logging.hpp"
@@ -54,8 +55,8 @@ namespace {
 void validate_operator_output_types(const op::operator_data* data,
                                     const op::sirius_physical_operator& op)
 {
-  if (data == nullptr) { return; }
-  if (!op.declared_output_schema_is_runtime_schema()) { return; }
+  if (data == nullptr || !op.declared_output_schema_is_runtime_schema()) { return; }
+  if (!log::get_sink()->should_log(log::level::warn)) { return; }
   auto* pipelineable_data = dynamic_cast<const op::pipelineable_operator_data*>(data);
   if (pipelineable_data == nullptr) { return; }
   const auto& expected_types = op.get_types();
@@ -71,7 +72,9 @@ void validate_operator_output_types(const op::operator_data* data,
       expected_types.size());
     return;
   }
-  const auto& batches = pipelineable_data->get_data_batches();
+  auto const& scan_def       = op.deferred_output();
+  bool const any_deferral_on = !scan_def.empty() || late_mat::deferrals_installed() > 0;
+  const auto& batches        = pipelineable_data->get_data_batches();
   for (size_t batch_index = 0; batch_index < batches.size(); batch_index++) {
     const auto& batch = batches[batch_index];
     if (!batch) { continue; }
@@ -88,10 +91,22 @@ void validate_operator_output_types(const op::operator_data* data,
       return;
     }
     for (cudf::size_type c = 0; c < tbl.num_columns(); c++) {
+      auto const col_idx     = static_cast<std::size_t>(c);
+      cudf::data_type actual = tbl.column(c).type();
+      if (!scan_def.empty() && scan_def.defers(col_idx)) {
+        cudf::data_type const expected_def{
+          col_idx == scan_def.rowid_position() ? scan_def.rowid_type : late_mat::kPlaceholderType};
+        if (actual == expected_def) { continue; }
+      } else if (any_deferral_on &&
+                 (actual.id() == late_mat::kRowidType ||
+                  actual.id() == late_mat::kNarrowRowidType ||
+                  actual.id() == late_mat::kPlaceholderType)) {
+        // Intermediate operators between a deferring scan and its materializing port pass rowids/placeholders through.
+        continue;
+      }
       cudf::data_type expected_cudf = physical_types.empty()
-                                        ? sirius::get_cudf_type(expected_types[c])
-                                        : physical_types[static_cast<std::size_t>(c)];
-      cudf::data_type actual        = tbl.column(c).type();
+                                        ? sirius::get_cudf_type(expected_types[col_idx])
+                                        : physical_types[col_idx];
       if (actual != expected_cudf) {
         SIRIUS_LOG_WARN(
           "gpu_pipeline_task: operator '{}' (id={}) output batch {} column {} datatype "
@@ -127,6 +142,7 @@ void log_operator_data(const op::sirius_physical_operator& op,
                        const char* label,
                        const std::string& extra_info = "")
 {
+  if (!log::get_sink()->should_log(log::level::trace)) { return; }
   std::string batch_rows = "";
   size_t total_bytes     = 0;
   size_t num_batches     = 0;
@@ -233,14 +249,14 @@ void synchronize_after_exception(::cuda::stream_ref stream, const sirius_pipelin
   }
 }
 
-/// FlowCSD latency category of one operator: PARTITION is the hash scatter of the out-of-core
+/// Espresso latency category of one operator: PARTITION is the hash scatter of the out-of-core
 /// join/group-by; every other operator (including the scan's post-decode filter) is compute.
 /// The scan's NVMe read and decode intervals nest inside and win by attribution priority.
-flowcsd::time_category operator_time_category(op::sirius_physical_operator const& op)
+espresso::time_category operator_time_category(op::sirius_physical_operator const& op)
 {
   return op.type == op::SiriusPhysicalOperatorType::PARTITION
-           ? flowcsd::time_category::hash_partition
-           : flowcsd::time_category::compute;
+           ? espresso::time_category::hash_partition
+           : espresso::time_category::compute;
 }
 
 std::unique_ptr<op::operator_data> run_one_operator(
@@ -252,7 +268,7 @@ std::unique_ptr<op::operator_data> run_one_operator(
   size_t num_operators,
   cucascade::memory::reservation_aware_resource_adaptor* allocator)
 {
-  flowcsd::timed_scope operator_scope{operator_time_category(op)};
+  espresso::timed_scope operator_scope{operator_time_category(op)};
   log_operator_data(op, operator_input_data, pipeline, task_id, "executing on");
 
   auto nvtx_label = std::format(
@@ -263,14 +279,31 @@ std::unique_ptr<op::operator_data> run_one_operator(
   // operator reads when this is the far end of a deferral.
   std::unique_ptr<op::operator_data> materialized;
   std::unique_ptr<op::operator_data> operator_output_data;
+  op::scan::pending_scan_sql_gpu_span scan_sql_span;
   try {
     materialized                = materialize_deferred_input(op, operator_input_data, stream);
     auto const& effective_input = materialized ? *materialized : operator_input_data;
     if (op.type != op::SiriusPhysicalOperatorType::GPU_SCAN) {
-      flowcsd::espresso_stage_scope const sql_scope{flowcsd::espresso_stage::sql_compute};
-      operator_output_data = op.execute(effective_input, stream);
-      stream.sync();
+      if (espresso::csd::GpuRuntime::is_open()) {
+        auto& rt               = espresso::csd::GpuRuntime::get();
+        auto const sql_host_t0 = std::chrono::steady_clock::now();
+        int sql_slot           = rt.begin_sql_gpu_span(stream.get());
+        absl::Cleanup release_sql_slot = [&rt, &sql_slot]() noexcept {
+          if (sql_slot >= 0) { rt.abort_sql_gpu_span(sql_slot); }
+        };
+        operator_output_data = op.execute(effective_input, stream);
+        rt.mark_sql_gpu_end(sql_slot, stream.get());
+        stream.sync();
+        int const finished_slot = sql_slot;
+        sql_slot                = -1;
+        rt.finish_sql_gpu_span(finished_slot, sql_host_t0, std::chrono::steady_clock::now());
+      } else {
+        espresso::espresso_stage_scope const sql_scope{espresso::espresso_stage::sql_compute};
+        operator_output_data = op.execute(effective_input, stream);
+        stream.sync();
+      }
     } else {
+      op::scan::scoped_scan_sql_gpu_span_binding const bind_scan_sql_span{scan_sql_span};
       operator_output_data = op.execute(effective_input, stream);
     }
   } catch (const std::exception& ex) {
@@ -321,18 +354,24 @@ std::unique_ptr<op::operator_data> run_one_operator(
       cudaGetErrorString(sticky_err));
   }
 
-  stream.sync();
-  auto end      = std::chrono::high_resolution_clock::now();
-  auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
-
-  auto peak_bytes        = allocator ? allocator->get_peak_allocated_bytes(stream) : 0;
-  std::string extra_info = std::format(
-    "execution time: {:.2f} ms, "
-    "peak allocated: {} bytes ({:.2f} MB)",
-    duration.count() / 1000.0,
-    peak_bytes,
-    static_cast<double>(peak_bytes) / (1024.0 * 1024.0));
-  log_operator_data(op, *operator_output_data, pipeline, task_id, "produced", extra_info);
+  if (op.type == op::SiriusPhysicalOperatorType::GPU_SCAN) {
+    stream.sync();
+    // Harvest any post-unpack GPU SQL span (`post_filter_and_project` / `normalize_physical_schema`) right after
+    // the existing scan stream synchronization (`0` extra `stream.sync()` calls).
+    scan_sql_span.finish_after_sync();
+  }
+  if (log::get_sink()->should_log(log::level::trace)) {
+    auto end        = std::chrono::high_resolution_clock::now();
+    auto duration   = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
+    auto peak_bytes = allocator ? allocator->get_peak_allocated_bytes(stream) : 0;
+    std::string extra_info = std::format(
+      "execution time: {:.2f} ms, "
+      "peak allocated: {} bytes ({:.2f} MB)",
+      duration.count() / 1000.0,
+      peak_bytes,
+      static_cast<double>(peak_bytes) / (1024.0 * 1024.0));
+    log_operator_data(op, *operator_output_data, pipeline, task_id, "produced", extra_info);
+  }
 
   validate_operator_output_types(operator_output_data.get(), op);
   return operator_output_data;
@@ -701,10 +740,14 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
            .data   = {.bytes = _reservation_bytes},
      }});
   try {
+    bool const is_nonresident_scan =
+      dynamic_cast<const op::scan::scan_operator_input*>(local_state._input_data.get()) != nullptr &&
+      !local_state._input_data->is_resident();
     local_state._input_data->prepare_for_processing(requested_memory_space, stream);
-    // synchronizing here to ensure the timing collected by Quent and logging for preparing the task
-    // is accurate.
-    stream.sync();
+    if (!is_nonresident_scan &&
+        local_state.get_reservation_size_info()->bytes_to_materialize_input > 0) {
+      stream.sync();
+    }
   } catch (const rmm::out_of_memory& oom) {
     auto peak_bytes = allocator->get_peak_allocated_bytes(stream);
     std::optional<std::size_t> retry_requested_bytes;

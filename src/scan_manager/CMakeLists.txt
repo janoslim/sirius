@@ -11,6 +11,7 @@ target_sources(
           pinned_chunk_stats.cpp
           readahead_scan_manager.cpp
           round_robin_strategy.cpp
+          espresso_ki3_prefetcher.cpp
           memory_prefetcher.cpp
           sirius_scan_manager.cpp
           split_connector.cpp

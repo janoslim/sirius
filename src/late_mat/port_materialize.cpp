@@ -71,7 +71,7 @@ void restore_bundle(std::vector<std::size_t> const& output_positions,
       "materialize a null value, which is not implemented");
   }
 
-  // SmartSSD post-join survival-bitmap late materialization (`FLOWCSD_CSD_LATE_MAT=1`).
+  // SmartSSD post-join survival-bitmap late materialization (`ESPRESSO_CSD_LATE_MAT=1`).
   if (!origins.empty() && origins.front().csd_table != nullptr) {
     auto const& csd_origin = origins.front().csd_table;
     std::vector<std::uint32_t> col_positions;

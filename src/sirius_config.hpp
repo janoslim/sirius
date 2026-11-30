@@ -19,7 +19,7 @@
 #include "config.hpp"
 #include "creator/config.hpp"
 #include "exec/config.hpp"
-#include "flowcsd/flowcsd_config.hpp"
+#include "espresso/espresso_config.hpp"
 #include "op/dynamic_filter/config.hpp"
 #include "scan_manager/config.hpp"
 
@@ -308,7 +308,7 @@ struct compression_config {
   std::string input_plan_dir{};
 };
 
-/// Where the pages of a large hash join's managed hash-table state live: FlowCSD fork, setting (라),
+/// Where the pages of a large hash join's managed hash-table state live: Espresso fork, setting (라),
 /// `sirius.memory.gpu.managed_hash_join_placement` (memory/managed_hash_join_memory.hpp).
 enum class managed_hash_join_placement : std::uint8_t {
   /// No hints: the driver moves a page to the GPU when the GPU touches it and evicts managed pages to
@@ -343,7 +343,7 @@ inline bool enum_to_string(managed_hash_join_placement placement, std::string& o
   return false;
 }
 
-/// FlowCSD fork, setting (라): a hash join that Sirius would partition because its build side
+/// Espresso fork, setting (라): a hash join that Sirius would partition because its build side
 /// exceeds `operator_params::max_build_hash_table_bytes`, and that one hash table can serve, runs
 /// unpartitioned with only its hash-table state in CUDA managed memory
 /// (memory/managed_hash_join_memory.hpp). Off, Sirius behaves as without the option.
@@ -429,13 +429,13 @@ struct sirius_config {
     return _compression_config;
   }
 
-  /// FlowCSD study knobs (the @c sirius.flowcsd YAML block).
-  [[nodiscard]] const flowcsd::flowcsd_config& get_flowcsd_config() const noexcept
+  /// Espresso study knobs (the @c sirius.espresso YAML block).
+  [[nodiscard]] const espresso::espresso_config& get_espresso_config() const noexcept
   {
-    return _flowcsd_config;
+    return _espresso_config;
   }
 
-  /// FlowCSD fork, setting (라): the `large_hash_join_in_managed_memory` and
+  /// Espresso fork, setting (라): the `large_hash_join_in_managed_memory` and
   /// `managed_hash_join_placement` keys of the @c sirius.memory.gpu YAML block.
   [[nodiscard]] const managed_hash_join_config& get_managed_hash_join_config() const noexcept
   {
@@ -480,7 +480,7 @@ struct sirius_config {
   operator_params _operator_params;
   telemetry_config _telemetry_config;
   compression_config _compression_config;
-  flowcsd::flowcsd_config _flowcsd_config;
+  espresso::espresso_config _espresso_config;
   managed_hash_join_config _managed_hash_join_config;
 };
 

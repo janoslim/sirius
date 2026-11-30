@@ -49,6 +49,8 @@ struct deferred_scan_output;
 struct csd_table_origin;
 }  // namespace sirius::late_mat
 
+#include "espresso/csd_gpu_runtime.hpp"
+
 namespace sirius::op::scan {
 
 /// One file's contribution to a split: where to read it from, its parsed
@@ -108,7 +110,7 @@ class page_index_cache {
  public:
   /// @p src's footer with its page index set up.  The first call for a file
   /// reads the page index through @p src's datasource (one host read, counted
-  /// as flowcsd metadata_read); later and concurrent calls for the same file
+  /// as espresso metadata_read); later and concurrent calls for the same file
   /// share that load.  @p options builds the reader that parses the page index.
   [[nodiscard]] std::shared_ptr<cudf::io::parquet::FileMetaData const> footer_with_page_index(
     parquet_source const& src, cudf::io::parquet_reader_options const& options);
@@ -138,7 +140,7 @@ class page_index_cache {
 ///
 ///   page skipping - the bulk route reading only the data pages that can hold
 ///             a surviving row.  Taken instead of plain bulk when
-///             @p page_indexes is given, flowcsd page skipping is on,
+///             @p page_indexes is given, espresso page skipping is on,
 ///             @p options carries a filter, and every source has a page index
 ///             and a flat schema.  Filter columns are read first, pruned by the
 ///             page statistics; payload columns second, pruned by the rows the
@@ -150,7 +152,7 @@ class page_index_cache {
 /// Every route honors @p options' row filter at row level exactly as
 /// @c read_parquet does, so the route never changes which rows come back.
 /// With the reader options Sirius uses, every route also refuses sources whose
-/// schemas differ.  The bulk routes record the flowcsd scan counters.
+/// schemas differ.  The bulk routes record the espresso scan counters.
 ///
 /// @param ranges  column-chunk ranges, one vector per entry of @p sources and in
 ///                the same order.  Only read on the plain bulk route; any source
@@ -178,29 +180,65 @@ class page_index_cache {
 /// this first.  Each source must have non-null metadata.
 void require_same_parquet_schema(std::span<parquet_source const> sources);
 
-// ---- Key Idea 1 and 2: Parquet scans on the eight SmartSSD FPGAs (flowcsd fork) ----
+// ---- Key Idea 1 and 2: Parquet scans on the eight SmartSSD FPGAs (espresso fork) ----
 //
-// Environment: FLOWCSD_CSD_FPGA=1 turns the route on; FLOWCSD_CSD_XCLBIN names the scan engine bitstream;
-// FLOWCSD_CSD_CATALOG names board/csd_scan_catalog.txt (per query and table: the single-column predicates the
-// engine evaluates); FLOWCSD_QUERY names the running query (q1..q22). FLOWCSD_CSD_COMPACT=1 adds Key Idea 2: the
-// engine (a bitstream built with the compact-tile transcoder) sends the surviving rows as compact tiles and the
-// GPU unpacks them. FLOWCSD_CSD_KI3=1 adds Key Idea 3: the GPU starts the scan engine through the cards' BAR0
-// registers and moves its output into GPU memory with size-selected XDMA chains (flowcsd/csd_gpu_runtime.hpp; runs
-// only as root inside the snvme window).
+// Environment: ESPRESSO_CSD_FPGA=1 turns the route on; ESPRESSO_CSD_XCLBIN names the scan engine bitstream;
+// ESPRESSO_CSD_CATALOG names board/csd_scan_catalog_ki2.txt (per query and table: the column/string predicates the
+// engine evaluates); ESPRESSO_QUERY names the running query (q01..q22). ESPRESSO_CSD_COMPACT=4 adds Key Idea 2: the
+// engine sends surviving rows as ROM-FSST + Delta-FOR v5 compact tiles (0xC7) and the GPU unpacks them.
+// ESPRESSO_CSD_KI3=1 adds Key Idea 3: the GPU drives NVMe + BAR0 + size-selected XDMA chains directly.
 
-/// True when Key Idea 1 is on ($FLOWCSD_CSD_FPGA=1).
+/// True when the Tier-2 thin native SmartSSD scan connector is enabled (`$ESPRESSO_CSD_NATIVE=1`),
+/// compiling predicates directly from Sirius's translated AST without `$ESPRESSO_CSD_CATALOG`.
+[[nodiscard]] bool csd_native_enabled() noexcept;
+
+/// True when SmartSSD FPGA scan execution is active: either via the catalog-free Tier-2 native
+/// connector (`$ESPRESSO_CSD_NATIVE=1`) or via the legacy catalog bypass (`$ESPRESSO_CSD_FPGA=1`
+/// with `$ESPRESSO_CSD_LEGACY_CATALOG_BYPASS=1`).
 [[nodiscard]] bool csd_fpga_enabled() noexcept;
 
-/// True when Key Idea 3 drives the cards from the GPU ($FLOWCSD_CSD_KI3=1; needs $FLOWCSD_CSD_FPGA=1).
+/// True when Key Idea 3 drives the cards from the GPU (`$ESPRESSO_CSD_KI3=1`, or default-on in
+/// `$ESPRESSO_CSD_NATIVE=1` unless `$ESPRESSO_CSD_KI3=0`; needs `csd_fpga_enabled()`).
 [[nodiscard]] bool csd_ki3_enabled() noexcept;
 
-/// True when Key Idea 3 reads and parses Parquet footers on the GPU ($FLOWCSD_CSD_KI3=1 and
-/// $FLOWCSD_CSD_KI3_HOST_FOOTER != 1).
+/// True when Key Idea 3 reads and parses Parquet footers on the GPU (`csd_ki3_enabled()` and
+/// `$ESPRESSO_CSD_KI3_HOST_FOOTER != 1`).
 [[nodiscard]] bool csd_ki3_gpu_footer_enabled() noexcept;
 
-/// True when Post-Join Survival-Bitmap CSD Late Materialization is enabled ($FLOWCSD_CSD_LATE_MAT=1 and
-/// $FLOWCSD_CSD_FPGA=1).
+/// True when Post-Join Survival-Bitmap CSD Late Materialization is enabled ($ESPRESSO_CSD_LATE_MAT=1 with either
+/// drop-in `$ESPRESSO_CSD_ENABLE=1` or `csd_fpga_enabled()`).
 [[nodiscard]] bool csd_late_mat_enabled() noexcept;
+
+/// Compiled 4-interval (398-bit) in-CSD streaming string-matcher predicate on one `BYTE_ARRAY` leaf column.
+struct csd_native_string_predicate {
+  std::string column_name;
+  std::vector<::espresso::csd::Interval> intervals;
+};
+
+/// Catalog-free native filter pushdown specification lowered from Sirius's scan predicate AST.
+struct csd_native_filter_spec {
+  cudf::ast::expression const* cudf_filter          = nullptr;  ///< Required cuDF AST filter (or nullptr)
+  cudf::ast::expression const* optional_cudf_filter = nullptr;  ///< Sound optional pre-filter (`IN` / dynamic range)
+  std::vector<csd_native_string_predicate> string_predicates{};
+  bool non_cudf_conjuncts_complete = true;  ///< False when any non-cuDF conjunct could not push to the string matcher
+
+  /// Pre-compiled FPGA predicate plan populated once per scan by `csd_ki3_plan_table_files` so per-split Stage-A
+  /// execution avoids re-converting footers or re-reading device AST literal scalars across splits.
+  bool has_precompiled_fpga_plan  = false;
+  bool precompiled_needs_residual = false;
+  std::vector<csd_native_string_predicate> precompiled_fpga_predicates{};
+};
+
+/// Execute Pass 1 of a CSD-deferred Parquet scan through drop-in `espresso::cudf_io::read_parquet_with_csd_rowids`
+/// using the query's translated cuDF AST filter (zero `$ESPRESSO_CSD_CATALOG`), splicing hardware `UINT64` rowids
+/// and `INT8` placeholders at the deferred positions.
+[[nodiscard]] std::unique_ptr<cudf::table> materialize_csd_ast_pass1_with_rowids(
+  std::span<parquet_source const> sources,
+  std::vector<std::string> const& target_column_names,
+  late_mat::deferred_scan_output const* deferred,
+  cudf::ast::expression const* filter_root,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr);
 
 /// Result of Key Idea 3 GPU parallel footer reading, Thrift parsing, and row-group statistics pruning for one file.
 struct csd_ki3_planned_file {
@@ -222,15 +260,22 @@ struct csd_ki3_null_predicate {
 [[nodiscard]] std::vector<csd_ki3_planned_file> csd_ki3_plan_table_files(
   std::vector<std::string> const& file_paths,
   std::vector<std::string> const& target_column_names,
-  std::vector<csd_ki3_null_predicate> const& null_predicates);
+  std::vector<csd_ki3_null_predicate> const& null_predicates,
+  csd_native_filter_spec* native_filter = nullptr);
+
+/// Pre-compile `native_filter` once against a parsed `FileMetaData` (used when `csd_ki3_gpu_footer_enabled()` is off).
+void csd_precompile_native_filter_from_footer(
+  cudf::io::parquet::FileMetaData const& footer,
+  std::span<csd_ki3_null_predicate const> null_predicates,
+  csd_native_filter_spec& native_filter);
+
+/// Batch-read and GPU-parse footers for all Parquet files referenced across a multi-table query in one single 8-SSD
+/// wave at query preparation start (`0` cross-query caching; populates only the intra-query epoch cache).
+void csd_ki3_preplan_query_files(std::vector<std::string> const& file_paths);
 
 /// Open the eight SmartSSD FPGAs once per process: load the bitstream (a no-op when it is already programmed),
 /// allocate the card buffers, and pin the output memory. Sirius calls this at extension load; later calls return.
 void csd_fpga_open();
-
-/// True when the running query ($FLOWCSD_QUERY) filters @p table_name with a string LIKE/prefix predicate, which
-/// the GPU evaluates after the scan; the FPGA then scans that table unfiltered.
-[[nodiscard]] bool csd_is_gpu_string_filter_scan(std::string const& table_name) noexcept;
 
 /// Materialize @p sources on the SmartSSD FPGAs: each file's selected row groups are read from the file's own
 /// SmartSSD into the card's DRAM, decoded, filtered by the catalog predicates, and projected to the unique
@@ -243,8 +288,37 @@ void csd_fpga_open();
   std::vector<std::string> const& target_column_names,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
-  late_mat::deferred_scan_output const* deferred     = nullptr,
-  std::unique_ptr<cudf::column>* out_unfiltered_rowid = nullptr);
+  late_mat::deferred_scan_output const* deferred = nullptr,
+  csd_native_filter_spec const* native_filter    = nullptr,
+  bool* out_needs_residual_gpu_filter            = nullptr);
+
+/// Stage-A compact-tile scan handle for `espresso_ki3_prefetcher`: holds evacuated compact-tile payload + accounting
+/// until `unpack_csd_fpga_ki3` runs Stage-B GPU unpack on the Sirius worker thread.
+struct csd_fpga_ki3_staged {
+  bool all_empty                 = false;
+  bool passthrough_to_gpu        = false;
+  bool needs_residual_gpu_filter = false;
+  std::vector<parquet_source> sources;
+  std::vector<std::string> target_column_names;
+  std::vector<std::string> kept_target_names;
+  std::vector<std::string> unique_cols;
+  late_mat::deferred_scan_output const* deferred = nullptr;
+  struct AccountingHolder;
+  std::shared_ptr<AccountingHolder> accounting;
+  ::espresso::csd::GpuStagedSplit runtime_staged;
+};
+
+[[nodiscard]] csd_fpga_ki3_staged stage_csd_fpga_ki3(
+  std::vector<parquet_source> sources,
+  std::vector<std::string> target_column_names,
+  late_mat::deferred_scan_output const* deferred,
+  ::espresso::csd::GpuStageAEvacOptions const& evac_opts,
+  csd_native_filter_spec const* native_filter = nullptr);
+
+[[nodiscard]] std::unique_ptr<cudf::table> unpack_csd_fpga_ki3(
+  csd_fpga_ki3_staged&& staged,
+  ::cuda::stream_ref worker_stream,
+  rmm::device_async_resource_ref mr);
 
 /// Post-join SmartSSD Pass 2 (`main.tex` §4.4.2): sort & deduplicate surviving 64-bit `rowid`s on the GPU, build
 /// `64 B`-aligned `<= 128 KiB` row-group survival bitmaps (skipping `0`-survivor row groups), scan only the deferred

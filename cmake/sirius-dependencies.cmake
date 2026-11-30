@@ -1,5 +1,6 @@
 # Dependencies
 find_package(cudf REQUIRED CONFIG)
+find_package(espresso REQUIRED CONFIG)
 find_package(raft REQUIRED CONFIG) # raft must be found before cuvs
 find_package(cuvs REQUIRED CONFIG)
 find_package(spdlog REQUIRED CONFIG)

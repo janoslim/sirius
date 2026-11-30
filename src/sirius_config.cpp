@@ -518,10 +518,10 @@ struct gpu_mem_config {
   std::variant<double, std::uint64_t> reservation_limit{1.0};
   double downgrade_trigger_fraction{0.8};
   double downgrade_stop_fraction{0.6};
-  // FlowCSD fork: allocate the GPU memory space from CUDA managed memory, so usage_limit_bytes may
+  // Espresso fork: allocate the GPU memory space from CUDA managed memory, so usage_limit_bytes may
   // exceed the GPU and the driver pages data to host memory (memory/managed_gpu_memory.hpp).
   bool managed_memory{false};
-  // FlowCSD fork, setting (라): only large hash joins keep their hash-table state in managed memory
+  // Espresso fork, setting (라): only large hash joins keep their hash-table state in managed memory
   // (memory/managed_hash_join_memory.hpp).
   managed_hash_join_config managed_hash_join{};
 
@@ -875,15 +875,15 @@ try {
     sirius::from_yaml(*n, settings._compression_config);
   }
 
-  // FlowCSD study knobs (Tutti backend, page skipping, direct spill, statistics)
-  if (auto n = r.optional_node("flowcsd")) {
-    flowcsd::flowcsd_config::from_yaml(*n, settings._flowcsd_config);
+  // Espresso study knobs (Tutti backend, page skipping, direct spill, statistics)
+  if (auto n = r.optional_node("espresso")) {
+    espresso::espresso_config::from_yaml(*n, settings._espresso_config);
   }
   // cuFile cannot write from or read into CUDA managed memory, and direct spill hands it GPU
   // memory space buffers; managed memory is meant to make that spill unnecessary anyway.
-  if (gpu_cfg.managed_memory && settings._flowcsd_config.direct_disk_spill) {
+  if (gpu_cfg.managed_memory && settings._espresso_config.direct_disk_spill) {
     throw std::runtime_error(
-      "sirius.memory.gpu.managed_memory and sirius.flowcsd.direct_disk_spill are mutually "
+      "sirius.memory.gpu.managed_memory and sirius.espresso.direct_disk_spill are mutually "
       "exclusive");
   }
   // Setting (라) splits GPU memory into the device-memory GPU memory space and the managed hash-table

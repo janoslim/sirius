@@ -15,6 +15,8 @@
  */
 
 // sirius
+#include "espresso/csd_gpu_runtime.hpp"
+#include "espresso/cudf_io.hpp"
 #include "io/cache/types.hpp"
 
 #include <data/data_batch_utils.hpp>
@@ -30,6 +32,7 @@
 #include <op/scan/sirius_gpu_scan_operator_data.hpp>
 #include <op/sirius_physical_operator.hpp>
 #include <pipeline/data_size_estimator.hpp>
+#include <scan_manager/espresso_ki3_prefetcher.hpp>
 #include <scan_manager/split_connector.hpp>
 #include <sirius/exception.hpp>
 #include <sirius_context.hpp>
@@ -53,6 +56,7 @@
 
 // standard library
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -338,7 +342,112 @@ std::unique_ptr<cudf::table> normalize_physical_schema(
   return std::make_unique<cudf::table>(std::move(columns));
 }
 
+/// True when `normalize_physical_schema` will actually run GPU range-check or cast kernels on at least one non-deferred
+/// column (avoids opening an empty `sql_compute` span when all carriers already match `targets`).
+bool table_has_carrier_mismatch(cudf::table_view table,
+                                std::vector<cudf::data_type> const& targets,
+                                late_mat::deferred_scan_output const* deferred) noexcept
+{
+  if (targets.empty() || static_cast<std::size_t>(table.num_columns()) != targets.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < targets.size(); ++i) {
+    if (deferred != nullptr && deferred->defers(i)) { continue; }
+    if (table.column(static_cast<cudf::size_type>(i)).type() != targets[i]) { return true; }
+  }
+  return false;
+}
+
+thread_local pending_scan_sql_gpu_span* g_bound_scan_sql_span = nullptr;
+
+/// RAII recorder for post-unpack GPU SQL kernels inside `sirius_gpu_scan_operator`: stamps `begin_sql_gpu_span` lazily
+/// right before the first post-unpack SQL kernel, stamps `mark_sql_gpu_end` after the last SQL kernel, aborts cleanly
+/// if any intermediate step throws, and hands the unharvested slot to `gpu_pipeline_task`'s existing `stream.sync()`.
+class scan_sql_gpu_span_recorder {
+ public:
+  explicit scan_sql_gpu_span_recorder(cudaStream_t stream) noexcept : _stream(stream) {}
+  scan_sql_gpu_span_recorder(scan_sql_gpu_span_recorder const&)            = delete;
+  scan_sql_gpu_span_recorder& operator=(scan_sql_gpu_span_recorder const&) = delete;
+
+  ~scan_sql_gpu_span_recorder() noexcept
+  {
+    if (_active && _slot >= 0 && ::espresso::csd::GpuRuntime::is_open()) {
+      ::espresso::csd::GpuRuntime::get().abort_sql_gpu_span(_slot);
+    }
+  }
+
+  void begin_if_needed()
+  {
+    if (_active || !::espresso::csd::GpuRuntime::is_open()) { return; }
+    _host_t0 = std::chrono::steady_clock::now();
+    _slot    = ::espresso::csd::GpuRuntime::get().begin_sql_gpu_span(_stream);
+    _active  = true;
+  }
+
+  void mark_end_and_handoff()
+  {
+    if (!_active) { return; }
+    auto& rt = ::espresso::csd::GpuRuntime::get();
+    rt.mark_sql_gpu_end(_slot, _stream);
+    if (g_bound_scan_sql_span != nullptr) {
+      g_bound_scan_sql_span->abort();
+      g_bound_scan_sql_span->active  = true;
+      g_bound_scan_sql_span->slot    = _slot;
+      g_bound_scan_sql_span->host_t0 = _host_t0;
+      _active                        = false;
+      _slot                          = -1;
+      return;
+    }
+    // Standalone fallback when `execute()` is invoked directly outside `gpu_pipeline_task`.
+    (void)cudaStreamSynchronize(_stream);
+    int const finished_slot = _slot;
+    _active                 = false;
+    _slot                   = -1;
+    rt.finish_sql_gpu_span(finished_slot, _host_t0, std::chrono::steady_clock::now());
+  }
+
+ private:
+  cudaStream_t _stream = nullptr;
+  bool _active         = false;
+  int _slot            = -1;
+  std::chrono::steady_clock::time_point _host_t0{};
+};
+
 }  // namespace
+
+void pending_scan_sql_gpu_span::finish_after_sync()
+{
+  if (!active) { return; }
+  int const finished_slot = slot;
+  auto const started_at   = host_t0;
+  active                  = false;
+  slot                    = -1;
+  if (::espresso::csd::GpuRuntime::is_open()) {
+    ::espresso::csd::GpuRuntime::get().finish_sql_gpu_span(
+      finished_slot, started_at, std::chrono::steady_clock::now());
+  }
+}
+
+void pending_scan_sql_gpu_span::abort() noexcept
+{
+  if (active && slot >= 0 && ::espresso::csd::GpuRuntime::is_open()) {
+    ::espresso::csd::GpuRuntime::get().abort_sql_gpu_span(slot);
+  }
+  active = false;
+  slot   = -1;
+}
+
+scoped_scan_sql_gpu_span_binding::scoped_scan_sql_gpu_span_binding(
+  pending_scan_sql_gpu_span& span) noexcept
+  : _prev(g_bound_scan_sql_span)
+{
+  g_bound_scan_sql_span = &span;
+}
+
+scoped_scan_sql_gpu_span_binding::~scoped_scan_sql_gpu_span_binding() noexcept
+{
+  g_bound_scan_sql_span = _prev;
+}
 
 //===----------------------------------------------------------------------===//
 // sirius_gpu_scan_operator
@@ -539,6 +648,7 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
   // transactional steal bypasses post_filter_and_project entirely, so it can neither elide the
   // deferred columns from the projection nor hand substitute_deferred_columns the survivor
   // positions it needs -- that path always falls through to the branch below instead.
+  bool used_transactional_cache = false;
   if (!wants_survivors && scan_input->converted_table_steal_pending &&
       (!scan_input->pushdown_row_filtered || _ingestible->output_assembly_is_leading_identity())) {
     output_table = scan_input->transactionally_steal_converted_table(
@@ -554,19 +664,32 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
           source, transactional_plan, stream, mem_space->get_default_allocator());
       },
       stream);
+    used_transactional_cache = (output_table != nullptr);
   }
 
-  if (output_table) {
+  if (!output_table && scan_input->csd_prefetch) {
+    scan_input->update(io::cache::scan_stage::reading);
+    if (auto claimed = scan_manager::espresso_ki3_prefetcher::consume_or_claim(*scan_input->csd_prefetch)) {
+      output_table = finish_csd_prefetch_split(
+        std::move(claimed->staged), *mem_space, stream, std::move(claimed->release_budget));
+    }
+  }
+
+  if (used_transactional_cache) {
     // Observation follows the commit so a failed cast attempt cannot be counted twice on retry.
     record_carrier_conversions(transactional_plan, _compressed_materialization_observer);
-  } else {
+  } else if (!output_table) {
     // Every non-candidate path remains unchanged: materialize, filter/project if needed, then
     // normalize the resulting owned table.
     auto const like_swar_fastpath = like_swar_fastpath_enabled();
     auto like_pattern_cache       = like_cache();
     auto materialized_table =
       _ingestible->materialize_table(*scan_input, stream, like_swar_fastpath, like_pattern_cache);
+    // Attribute post-materialize GPU SQL kernels (`post_filter_and_project`, non-CSD `substitute_deferred_columns`,
+    // and carrier-casting `normalize_physical_schema`) to lane 5 (`sql_compute`), strictly after `materialize_table`.
+    scan_sql_gpu_span_recorder sql_span{stream.get()};
     if (materialized_table.state != filter_state::ROW_FILTERED_AND_PROJECTED) {
+      sql_span.begin_if_needed();
       // Elide the deferred columns from the projection: realizing the batch would
       // copy values this scan is about to replace with a rowid.
       output_table = _ingestible->post_filter_and_project(std::move(materialized_table),
@@ -580,15 +703,16 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
       output_table = materialized_table.table.release(stream, mem_space->get_default_allocator());
     }
 
-    // Late materialization, producing half. On the SmartSSD CSD path (`csd_fpga_enabled()`),
-    // `materialize_csd_fpga` already extracted the 64-bit `(card_idx, file_idx, rg_idx, row_in_rg)`
-    // rowid directly from each row group's hardware `REGION_BITVECTOR` and spliced the placeholders.
-    if (wants_survivors && !csd_fpga_enabled()) {
+    // Late materialization, producing half. On the SmartSSD CSD path (`csd_fpga_enabled()` or
+    // `csd_late_mat_enabled()`), Pass 1 already extracted the 64-bit `(card_idx, file_idx, rg_idx, row_in_rg)`
+    // rowid directly from hardware bitvectors and spliced the placeholders.
+    if (wants_survivors && !csd_fpga_enabled() && !csd_late_mat_enabled()) {
       if (!scan_input->origin) {
         throw std::runtime_error(
           "[sirius_gpu_scan_operator::execute] a deferral is installed but this split carries no "
           "origin; the scan cannot say where its rows came from");
       }
+      sql_span.begin_if_needed();
       std::optional<cudf::column_view> const survivor_view =
         survivors ? std::optional<cudf::column_view>{survivors->view()} : std::nullopt;
       output_table = substitute_deferred_columns(std::move(output_table),
@@ -605,14 +729,19 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
     // the deferred positions then hold a rowid and placeholders, which it skips, and the elided
     // columns are back so the arity check holds.
     if (has_explicit_physical_schema || scan_input->is_resident()) {
+      auto const* deferred_ptr = wants_survivors ? &deferred_output() : nullptr;
+      if (table_has_carrier_mismatch(output_table->view(), targets, deferred_ptr)) {
+        sql_span.begin_if_needed();
+      }
       output_table = normalize_physical_schema(std::move(output_table),
                                                targets,
                                                has_explicit_physical_schema,
-                                               wants_survivors ? &deferred_output() : nullptr,
+                                               deferred_ptr,
                                                _compressed_materialization_observer,
                                                stream,
                                                mem_space->get_default_allocator());
     }
+    sql_span.mark_end_and_handoff();
   }
 
   // Read the size before moving the table into a batch to avoid locking the batch. Publish rows
@@ -631,6 +760,106 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
   }
   std::vector<std::shared_ptr<::cucascade::data_batch>> batches{std::move(batch)};
   return std::make_unique<pipelineable_operator_data>(std::move(batches));
+}
+
+std::unique_ptr<csd_ingestible_staged_split> sirius_gpu_scan_operator::stage_csd_prefetch_split(
+  scan_info const& metadata,
+  bool allow_device_tier,
+  std::optional<rmm::device_async_resource_ref> device_tier_mr)
+{
+  auto* pq = dynamic_cast<parquet_gpu_ingestible*>(_ingestible.get());
+  if (pq == nullptr) {
+    throw std::runtime_error("[sirius_gpu_scan_operator::stage_csd_prefetch_split] expected parquet_gpu_ingestible");
+  }
+  return pq->stage_csd_ki3_split(metadata, allow_device_tier, device_tier_mr);
+}
+
+std::size_t sirius_gpu_scan_operator::preunpack_csd_prefetch_split(
+  csd_ingestible_staged_split& staged,
+  cucascade::memory::memory_space const& mem_space,
+  ::cuda::stream_ref unpack_stream)
+{
+  auto* pq = dynamic_cast<parquet_gpu_ingestible*>(_ingestible.get());
+  if (pq == nullptr) {
+    throw std::runtime_error("[sirius_gpu_scan_operator::preunpack_csd_prefetch_split] expected parquet_gpu_ingestible");
+  }
+  return pq->preunpack_staged_csd_ki3_split(staged, mem_space, unpack_stream);
+}
+
+std::unique_ptr<cudf::table> sirius_gpu_scan_operator::finish_csd_prefetch_split(
+  std::unique_ptr<csd_ingestible_staged_split> staged,
+  cucascade::memory::memory_space const& mem_space,
+  ::cuda::stream_ref worker_stream,
+  std::function<void()> on_slab_released)
+{
+  auto* pq = dynamic_cast<parquet_gpu_ingestible*>(_ingestible.get());
+  if (pq == nullptr) {
+    throw std::runtime_error("[sirius_gpu_scan_operator::finish_csd_prefetch_split] expected parquet_gpu_ingestible");
+  }
+  auto const like_swar_fastpath = like_swar_fastpath_enabled();
+  auto like_pattern_cache       = like_cache();
+  auto const wants_survivors    = !deferred_output().empty();
+
+  // If the background producer already ran Stage-B GPU unpack on its non-blocking unpack stream while downstream
+  // `GPU SQL` executed, consume the ready `filtered_table` directly (`0 ms` worker unpack stall); otherwise run
+  // just-in-time unpack on `worker_stream` (used automatically under tight VRAM to keep `Q17`/`Q21` Spill-free).
+  filtered_table materialized_table = [&]() {
+    if (staged->preunpacked.has_value()) {
+      auto ready       = std::move(*staged->preunpacked);
+      auto const state = ready.state;
+      // Rebind every column's `device_buffer` deallocation stream from the already-synced producer unpack stream
+      // to `worker_stream`: `post_filter_and_project` (`Q04`/`Q21` residual column-to-column filter) launches
+      // `exec.select` asynchronously on `worker_stream` and destroys the input `cudf::table` immediately on the
+      // CPU (`record_reader_event` is a no-op on `std::unique_ptr<cudf::table>`), so buffers still bound to the
+      // idle unpack stream would be recycled by `cucascade` while `exec.select` is still reading them.
+      auto raw_tbl        = ready.table.release(worker_stream, mem_space.get_default_allocator());
+      auto raw_columns    = raw_tbl->release();
+      rmm::cuda_stream_view const worker_sv{worker_stream.get()};
+      for (auto& column : raw_columns) {
+        column = cudf::rebind_stream(std::move(*column), worker_sv);
+      }
+      auto rebound = std::make_unique<cudf::table>(std::move(raw_columns));
+      staged->preunpacked.reset();
+      if (on_slab_released) { on_slab_released(); }
+      return filtered_table{owning_table_view{std::move(rebound)}, state};
+    }
+    return pq->unpack_staged_csd_ki3_split(
+      std::move(staged), mem_space, worker_stream, like_swar_fastpath, like_pattern_cache, std::move(on_slab_released));
+  }();
+  // Attribute post-unpack GPU SQL kernels (`post_filter_and_project` residual WHERE/projection and carrier-casting
+  // `normalize_physical_schema`) to lane 5 (`sql_compute`), strictly after `unpack_staged_csd_ki3_split` returns.
+  scan_sql_gpu_span_recorder sql_span{worker_stream.get()};
+  std::unique_ptr<cudf::table> output_table;
+  if (materialized_table.state != filter_state::ROW_FILTERED_AND_PROJECTED) {
+    sql_span.begin_if_needed();
+    output_table = _ingestible->post_filter_and_project(std::move(materialized_table),
+                                                        mem_space,
+                                                        worker_stream,
+                                                        like_swar_fastpath,
+                                                        std::move(like_pattern_cache),
+                                                        /*survivors=*/nullptr,
+                                                        deferred_output().output_positions);
+  } else {
+    output_table = materialized_table.table.release(worker_stream, mem_space.get_default_allocator());
+  }
+
+  auto const& targets                      = normalization_targets();
+  bool const has_explicit_physical_schema = has_physical_overrides();
+  if (has_explicit_physical_schema) {
+    auto const* deferred_ptr = wants_survivors ? &deferred_output() : nullptr;
+    if (table_has_carrier_mismatch(output_table->view(), targets, deferred_ptr)) {
+      sql_span.begin_if_needed();
+    }
+    output_table = normalize_physical_schema(std::move(output_table),
+                                             targets,
+                                             has_explicit_physical_schema,
+                                             deferred_ptr,
+                                             _compressed_materialization_observer,
+                                             worker_stream,
+                                             mem_space.get_default_allocator());
+  }
+  sql_span.mark_end_and_handoff();
+  return output_table;
 }
 
 std::size_t sirius_gpu_scan_operator::resident_carrier_conversion_peak_memory_estimate(
@@ -660,9 +889,10 @@ std::size_t sirius_gpu_scan_operator::no_history_peak_memory_estimate(
     return std::max(stats.bytes, stats.working_set_bytes);
   }
 
-  // SmartSSD CSD scans decode and filter inside SmartSSD DRAM and stage into pre-allocated GPU BAR1;
-  // the GPU memory pool only holds the surviving output table (`stats.bytes`, no 8x cuDF carrier expansion).
-  if (csd_fpga_enabled()) { return stats.bytes; }
+  // SmartSSD CSD scans (both drop-in `ESPRESSO_CSD_ENABLE=1` and legacy bypass) decode and filter inside
+  // SmartSSD DRAM and stage into pre-allocated GPU BAR1; the GPU memory pool only holds the surviving output
+  // table (`stats.bytes`, no 8x cuDF carrier expansion).
+  if (csd_fpga_enabled() || ::espresso::cudf_io::is_csd_dropin_enabled()) { return stats.bytes; }
 
   // Fresh reads expand projected bytes by the maximum carrier factor. The working set may also
   // contain decoded filter-only columns, so add only the bytes beyond the projected input.

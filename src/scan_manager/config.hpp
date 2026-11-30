@@ -99,7 +99,7 @@ enum class io_backend {
   /// The kvikIO backend (drives @c kvikio::FileHandle directly).
   kvikio,
   /// The Sirius stack, except that local paths under
-  /// @c flowcsd_config::tutti_path_prefixes are read through Tutti
+  /// @c espresso_config::tutti_path_prefixes are read through Tutti
   /// (GPU-initiated NVMe I/O) by @c io::tutti::tutti_ioctx.
   tutti,
 };

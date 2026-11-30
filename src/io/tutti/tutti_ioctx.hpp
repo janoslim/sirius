@@ -16,10 +16,10 @@
 
 #pragma once
 
-// ioctx that serves local Parquet files through Tutti (FlowCSD study).
+// ioctx that serves local Parquet files through Tutti (Espresso study).
 //
 // With `scan_manager.backend: tutti`, io_context_registry routes every path
-// under flowcsd_config::tutti_path_prefixes here.  Device destinations travel
+// under espresso_config::tutti_path_prefixes here.  Device destinations travel
 // NVMe -> registered GPU slab -> destination through tutti_service; host
 // destinations (footer and page-index reads) use pread on an O_DIRECT
 // descriptor.  The backend has no host staging and cannot carry a prefetching
@@ -90,7 +90,7 @@ class tutti_ioctx final : public ioctx {
     this->pre_destroy();
   }
 
-  /// Whether @p path lies under one of flowcsd::config().tutti_path_prefixes.
+  /// Whether @p path lies under one of espresso::config().tutti_path_prefixes.
   /// Static so io_context_registry can use it as this backend's path checker.
   [[nodiscard]] static bool claims(std::string_view path) noexcept;
 

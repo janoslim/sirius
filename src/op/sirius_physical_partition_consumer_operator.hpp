@@ -53,7 +53,7 @@ struct partition_sizing_input {
 /// partition can configure its own wiring (e.g. enabling build-side concat_all). `placement` says
 /// which GPU each partition runs on; the partition hands it to every operator that emits this
 /// exchange's partitioned data. `managed_hash_state` marks a hash join that runs unpartitioned
-/// with its hash-table state in CUDA managed memory (FlowCSD fork, setting (라);
+/// with its hash-table state in CUDA managed memory (Espresso fork, setting (라);
 /// memory/managed_hash_join_memory.hpp).
 struct partition_strategy {
   /// @throws std::invalid_argument if `num_partitions < 1` or the placement covers a different

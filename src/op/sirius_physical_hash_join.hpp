@@ -132,7 +132,7 @@ struct build_probe_decision {
 /// use `round_robin` over `active_gpu_ids`. An empty
 /// `active_gpu_ids` yields unpinned placements.
 ///
-/// FlowCSD fork, setting (라): with `large_hash_join_in_managed_memory`, a build-side decision whose
+/// Espresso fork, setting (라): with `large_hash_join_in_managed_memory`, a build-side decision whose
 /// join one hash table can serve (BUILD_PROBE-eligible apart from its size) but whose per-GPU build
 /// reaches `max_build_hash_table_bytes` runs BUILD_PROBE in one non-broadcast partition with
 /// `managed_hash_state` set, provided `build_rows` fits one cuDF table; a MARK join over the budget,
@@ -386,13 +386,13 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
     return _max_build_hash_table_bytes;
   }
 
-  /// @brief FlowCSD fork, setting (라): whether this join's type and mode allow it to run
+  /// @brief Espresso fork, setting (라): whether this join's type and mode allow it to run
   /// unpartitioned with its hash-table state in managed memory once its build turns out too large
   /// (option on; not right-family, full outer or mixed). The build-side PARTITION uses this before
   /// the strategy is known, to move late build batches into managed memory as they arrive.
   [[nodiscard]] bool may_keep_hash_state_in_managed_memory() const noexcept;
 
-  /// @brief FlowCSD fork, setting (라): true once get_partition_strategy chose to run this join
+  /// @brief Espresso fork, setting (라): true once get_partition_strategy chose to run this join
   /// unpartitioned with its hash-table state in managed memory.
   [[nodiscard]] bool keeps_hash_state_in_managed_memory() const noexcept
   {

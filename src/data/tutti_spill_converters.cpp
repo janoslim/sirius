@@ -25,8 +25,8 @@
 
 #include "data/tutti_spill_converters.hpp"
 
-#include "flowcsd/flowcsd_config.hpp"
-#include "flowcsd/flowcsd_stats.hpp"
+#include "espresso/espresso_config.hpp"
+#include "espresso/espresso_stats.hpp"
 #include "io/tutti/tutti_service.hpp"
 #include "log/logging.hpp"
 #include "telemetry/nvtx.hpp"
@@ -123,7 +123,7 @@ std::optional<std::uint64_t> take_first_fit(std::map<std::uint64_t, std::uint64_
 /**
  * @brief Process-wide allocator of regions in the preallocated spill files.
  *
- * Opens every `*.spill` file of each flowcsd spill dir once through Tutti (on the first spill)
+ * Opens every `*.spill` file of each espresso spill dir once through Tutti (on the first spill)
  * and keeps a first-fit free list per file.  Successive batches start on the next spill dir
  * (round robin, one dir per NVMe drive), so spill traffic alternates between the drives; a full
  * drive passes the batch on to the others.
@@ -184,12 +184,12 @@ tutti_spill_store& tutti_spill_store::instance()
   return *store;
 }
 
-tutti_spill_store::tutti_spill_store() { open_spill_dirs(flowcsd::config().spill_dirs); }
+tutti_spill_store::tutti_spill_store() { open_spill_dirs(espresso::config().spill_dirs); }
 
 void tutti_spill_store::open_spill_dirs(std::vector<std::string> const& spill_dirs)
 {
   if (spill_dirs.empty()) {
-    throw std::runtime_error("direct_disk_spill needs sirius.flowcsd.spill_dirs");
+    throw std::runtime_error("direct_disk_spill needs sirius.espresso.spill_dirs");
   }
   bool const use_tutti = io::tutti::tutti_service::configured();
   if (use_tutti) {
@@ -222,7 +222,11 @@ void tutti_spill_store::open_spill_dirs(std::vector<std::string> const& spill_di
         file.file_id  = service.open_file(path);
         raw_size      = service.file_size(file.file_id);
       } else {
-        file.kvikio_handle.emplace(path, "r+", kvikio::FileHandle::m644, kvikio::CompatMode::OFF);
+        auto const* ki3_env    = std::getenv("ESPRESSO_CSD_KI3");
+        auto const compat_mode = (ki3_env != nullptr && std::string_view{ki3_env} == "1")
+                                   ? kvikio::CompatMode::ON
+                                   : kvikio::CompatMode::OFF;
+        file.kvikio_handle.emplace(path, "r+", kvikio::FileHandle::m644, compat_mode);
         raw_size = file.kvikio_handle->nbytes();
       }
       auto const usable_bytes = rmm::align_down(raw_size, SPILL_ALIGNMENT_BYTES);
@@ -234,7 +238,7 @@ void tutti_spill_store::open_spill_dirs(std::vector<std::string> const& spill_di
   _configured_dirs = spill_dirs;
   _use_tutti       = use_tutti;
   _dir_count       = spill_dirs.size();
-  SIRIUS_LOG_INFO("[flowcsd] {} spill store: {} files, {} bytes in {} spill dirs",
+  SIRIUS_LOG_INFO("[espresso] {} spill store: {} files, {} bytes in {} spill dirs",
                   use_tutti ? "tutti" : "kvikio-gds",
                   _files.size(),
                   _capacity_bytes,
@@ -248,9 +252,9 @@ tutti_spill_region tutti_spill_store::allocate(std::uint64_t bytes)
   nvtx_scoped_range const control_range{"gsb::spill::control"};
 
   std::lock_guard lock(_mutex);
-  if (_used_bytes == 0 && (_configured_dirs != flowcsd::config().spill_dirs ||
+  if (_used_bytes == 0 && (_configured_dirs != espresso::config().spill_dirs ||
                            _use_tutti != io::tutti::tutti_service::configured())) {
-    open_spill_dirs(flowcsd::config().spill_dirs);
+    open_spill_dirs(espresso::config().spill_dirs);
   }
   auto const first_dir_index = _next_dir_index;
   _next_dir_index            = (_next_dir_index + 1) % _dir_count;
@@ -259,7 +263,7 @@ tutti_spill_region tutti_spill_store::allocate(std::uint64_t bytes)
     if (auto const region = allocate_in_dir(dir_index, bytes)) {
       _used_bytes += bytes;
       // Peak live spill per query sizes the spill files (05_prealloc_spill.sh).
-      flowcsd::max_bytes(flowcsd::byte_counter::spill_live_peak, _used_bytes);
+      espresso::max_bytes(espresso::byte_counter::spill_live_peak, _used_bytes);
       return *region;
     }
   }
@@ -340,8 +344,8 @@ tutti_spill_representation::~tutti_spill_representation() noexcept
 {
   // A batch dropped while still spilled was written to NVMe for nothing; make that visible.
   if (_reads.load(std::memory_order_relaxed) == 0 && _region.size_bytes > 0) {
-    flowcsd::add_bytes(flowcsd::byte_counter::spill_unread, _region.size_bytes);
-    SIRIUS_LOG_INFO("[flowcsd] spill dropped unread {} B in {} at {}",
+    espresso::add_bytes(espresso::byte_counter::spill_unread, _region.size_bytes);
+    SIRIUS_LOG_INFO("[espresso] spill dropped unread {} B in {} at {}",
                     _region.size_bytes,
                     tutti_spill_store::instance().file_path(_region.file_index),
                     _region.offset_bytes);
@@ -529,12 +533,12 @@ std::unique_ptr<cucascade::idata_representation> convert_gpu_to_tutti_spill(
   std::optional<nvtx_scoped_range> control_range{std::in_place, "gsb::spill::control"};
   // Open the spill files (first spill only) before the timer: setup, not part of moving a batch.
   auto& store = tutti_spill_store::instance();
-  flowcsd::timed_scope spill_timer{flowcsd::time_category::spill_write};
+  espresso::timed_scope spill_timer{espresso::time_category::spill_write};
   nvtx3::scoped_range nvtx_range{"sirius::spill::gpu_to_tutti"};
   // Trace: everything before the Tutti write -- waiting for the batch's producer kernels
   // (the stream.sync below), planning the layout and taking a region.
-  std::optional<flowcsd::trace_scope> prepare_trace{std::in_place,
-                                                    flowcsd::trace_category::spill_w_prepare};
+  std::optional<espresso::trace_scope> prepare_trace{std::in_place,
+                                                    espresso::trace_category::spill_w_prepare};
   auto& gpu_source             = source.cast<cucascade::gpu_table_representation>();
   cudf::table_view const table = gpu_source.get_table_view();
 
@@ -577,13 +581,13 @@ std::unique_ptr<cucascade::idata_representation> convert_gpu_to_tutti_spill(
   if (!writes.empty()) {
     auto const transfer = submit_spill_io(store, region, &writes, nullptr, stream);
     issued_bytes        = transfer.issued_bytes;
-    flowcsd::add_bytes(flowcsd::byte_counter::spill_write, transfer.issued_bytes);
-    flowcsd::add_count(flowcsd::event_counter::io_requests, transfer.requests);
+    espresso::add_bytes(espresso::byte_counter::spill_write, transfer.issued_bytes);
+    espresso::add_count(espresso::event_counter::io_requests, transfer.requests);
   }
   control_range.emplace("gsb::spill::control");
-  flowcsd::add_count(flowcsd::event_counter::spilled_batches, 1);
+  espresso::add_count(espresso::event_counter::spilled_batches, 1);
   // One line per batch: shows which drive (spill dir) every spill went to.
-  SIRIUS_LOG_INFO("[flowcsd] spill write {} B ({} rows) to {} at {}",
+  SIRIUS_LOG_INFO("[espresso] spill write {} B ({} rows) to {} at {}",
                   issued_bytes,
                   table.num_rows(),
                   store.file_path(region.file_index),
@@ -742,7 +746,7 @@ std::unique_ptr<cucascade::idata_representation> convert_tutti_spill_to_gpu(
   [[maybe_unused]] cucascade::memory::reservation* reservation)
 {
   nvtx_scoped_range const control_range{"gsb::spill::control"};
-  flowcsd::timed_scope spill_timer{flowcsd::time_category::spill_read};
+  espresso::timed_scope spill_timer{espresso::time_category::spill_read};
   nvtx3::scoped_range nvtx_range{"sirius::spill::tutti_to_gpu"};
   auto const& spilled = source.cast<tutti_spill_representation>();
   auto const& region  = spilled.region();
@@ -758,7 +762,7 @@ std::unique_ptr<cucascade::idata_representation> convert_tutti_spill_to_gpu(
   std::vector<restored_buffers> column_buffers;
   column_buffers.reserve(columns.size());
   {
-    flowcsd::trace_scope const prepare_trace{flowcsd::trace_category::spill_r_prepare};
+    espresso::trace_scope const prepare_trace{espresso::trace_category::spill_r_prepare};
     nvtx_scoped_range const restore_range{"gsb::spill::restore"};
     for (auto const& meta : columns) {
       column_buffers.push_back(
@@ -768,15 +772,15 @@ std::unique_ptr<cucascade::idata_representation> convert_tutti_spill_to_gpu(
   if (!reads.empty()) {
     auto const transfer =
       submit_spill_io(tutti_spill_store::instance(), region, nullptr, &reads, stream);
-    flowcsd::add_bytes(flowcsd::byte_counter::spill_read, transfer.issued_bytes);
-    flowcsd::add_count(flowcsd::event_counter::io_requests, transfer.requests);
+    espresso::add_bytes(espresso::byte_counter::spill_read, transfer.issued_bytes);
+    espresso::add_count(espresso::event_counter::io_requests, transfer.requests);
   }
 
   // Rebuild the cudf columns from the filled buffers.
   std::vector<std::unique_ptr<cudf::column>> gpu_columns;
   gpu_columns.reserve(columns.size());
   {
-    flowcsd::trace_scope const unpack_trace{flowcsd::trace_category::spill_r_unpack};
+    espresso::trace_scope const unpack_trace{espresso::trace_category::spill_r_unpack};
     nvtx_scoped_range const restore_range{"gsb::spill::restore"};
     for (std::size_t i = 0; i < columns.size(); ++i) {
       gpu_columns.push_back(
@@ -785,8 +789,8 @@ std::unique_ptr<cucascade::idata_representation> convert_tutti_spill_to_gpu(
     stream.sync();
   }
   spilled.mark_read();
-  flowcsd::add_count(flowcsd::event_counter::restored_batches, 1);
-  SIRIUS_LOG_INFO("[flowcsd] spill read {} B from {} at {}",
+  espresso::add_count(espresso::event_counter::restored_batches, 1);
+  SIRIUS_LOG_INFO("[espresso] spill read {} B from {} at {}",
                   region.size_bytes,
                   tutti_spill_store::instance().file_path(region.file_index),
                   region.offset_bytes);
@@ -802,7 +806,7 @@ std::unique_ptr<cucascade::idata_representation> convert_tutti_spill_to_gpu(
 
 void register_tutti_spill_converters(cucascade::representation_converter_registry& registry)
 {
-  auto const& config = flowcsd::config();
+  auto const& config = espresso::config();
   if (!config.direct_disk_spill) { return; }
   bool const use_tutti = io::tutti::tutti_service::configured();
   // register_converter throws on duplicate keys, so drop the builtin GPU -> DISK converter first.
@@ -818,7 +822,7 @@ void register_tutti_spill_converters(cucascade::representation_converter_registr
     if (!spill_dirs.empty()) { spill_dirs += ", "; }
     spill_dirs += dir;
   }
-  SIRIUS_LOG_INFO("[flowcsd] registered direct GPU <-> DISK spill through {} (spill dirs: {})",
+  SIRIUS_LOG_INFO("[espresso] registered direct GPU <-> DISK spill through {} (spill dirs: {})",
                   use_tutti ? "Tutti" : "KvikIO GDS",
                   spill_dirs);
 }

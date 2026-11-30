@@ -63,11 +63,11 @@ enum class staging_pool { scan, spill };
 
 class tutti_service {
  public:
-  /// The service built from flowcsd::config() on first use.  Throws when
+  /// The service built from espresso::config() on first use.  Throws when
   /// `tutti_runtime_config` is empty or the runtime cannot be created.
   static tutti_service& instance();
 
-  /// True when flowcsd::config() names a Tutti runtime (cheap; does not connect).
+  /// True when espresso::config() names a Tutti runtime (cheap; does not connect).
   [[nodiscard]] static bool configured() noexcept;
 
   virtual ~tutti_service() = default;

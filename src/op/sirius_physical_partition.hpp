@@ -158,7 +158,7 @@ class sirius_physical_partition : public sirius_physical_operator {
    * @brief Records each batch pushed into the build side's FULL `default` port in the arrival
    * ledger, when the downstream join accumulates dynamic filters.
    *
-   * Setting (라) of the FlowCSD fork: first moves a late build batch into managed memory (see
+   * Setting (라) of the Espresso fork: first moves a late build batch into managed memory (see
    * keep_late_build_batch_in_managed_memory); that takes the batch's exclusive lock and copies its
    * device data, an exception to the hook's rule that holds because the batch is fresh output of
    * the pushing task and not yet poppable.
