@@ -16,6 +16,7 @@
 
 #include "transparent/plan_source_policy.hpp"
 
+#include "op/scan/espresso/espresso_scan.hpp"
 #include "planner/connector_registry.hpp"
 #include "sirius_sql_rewrite.hpp"
 
@@ -84,6 +85,18 @@ scan_source_policy classify(duckdb::BoundTableFunction const& function,
         result.permits_cpu_replay = false;
         result.reason             = "S3 CPU fallback is not supported";
         break;
+      }
+    }
+    // With SIRIUS_ESPRESSO=1 the SmartSSDs decode scans of their mounts, so a GPU failure of such a
+    // query may be an Espresso failure. A CPU replay would answer without Espresso and hide it.
+    if (result.permits_cpu_replay && op::scan::espresso_scan::enabled()) {
+      bool on_smartssd = !files->file_list->IsEmpty();
+      for (auto const& file : files->file_list->Files()) {
+        on_smartssd = on_smartssd && op::scan::espresso_scan::on_smartssd_mount(file.path);
+      }
+      if (on_smartssd) {
+        result.permits_cpu_replay = false;
+        result.reason = "Espresso decodes this SmartSSD scan; a CPU replay would hide its failure";
       }
     }
   }

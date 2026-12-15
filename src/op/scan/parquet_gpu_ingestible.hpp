@@ -90,6 +90,18 @@ class parquet_gpu_ingestible : public gpu_ingestible {
   {
     return _core.next_split_provider(std::move(resolve));
   }
+  /// The scan's canonical plan (data columns in reader order).
+  [[nodiscard]] scan_plan const& plan() const noexcept { return _core.plan(); }
+  /// Decode this scan's splits with @p decode instead of the cuDF reader (parquet_scan_core).
+  void set_decode_override(decode_fn decode) { _core.set_decode_override(std::move(decode)); }
+  /// See parquet_scan_core::set_decoder_reads_files.
+  void set_decoder_reads_files() noexcept { _core.set_decoder_reads_files(); }
+  /// See parquet_scan_core::key_range_row_groups.
+  [[nodiscard]] std::vector<std::vector<cudf::size_type>> key_range_row_groups(
+    parquet_split_info const& split) const
+  {
+    return _core.key_range_row_groups(split);
+  }
   filtered_table materialize_metadata_to_table(
     scan_info const& info,
     const cucascade::memory::memory_space& space,

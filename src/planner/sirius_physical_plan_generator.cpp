@@ -49,6 +49,7 @@
 #include "op/dynamic_filter/sirius_physical_build_filter.hpp"
 #include "op/partition/consumer_partition_policy.hpp"
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
+#include "op/scan/espresso/espresso_scan.hpp"
 #include "op/scan/iceberg_dv_preparation.hpp"
 #include "op/scan/iceberg_gpu_ingestible.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
@@ -1231,6 +1232,9 @@ prepared_scan_source prepare_scan_source(std::unique_ptr<InfoT> info,
       prepared.empty_source = std::move(empty);
       return prepared;
     }
+    // SIRIUS_ESPRESSO=1: the SmartSSDs decode this scan when Espresso can read it; otherwise the
+    // reason goes to stderr. Unset or off, nothing happens (op/scan/espresso/espresso_scan.hpp).
+    static_cast<void>(sirius::op::scan::espresso_scan::install_decoder(*ingestible));
   }
   prepared.ingestible = std::move(ingestible);
   return prepared;

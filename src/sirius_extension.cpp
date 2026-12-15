@@ -56,6 +56,7 @@
 #include "exchange/exchange_runtime.hpp"
 #include "exchange/worker_control.hpp"
 #include "expression_evaluator/expression_evaluator_strategy.hpp"
+#include "op/scan/espresso/espresso_scan.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
@@ -4553,6 +4554,9 @@ static void LoadInternal(ExtensionLoader& loader)
   if (!sirius_disabled) {
     publish_transparent_optimizer_mask(config);
     db.GetObjectCache().Put(SiriusRuntimeReady::KEY, make_shared_ptr<SiriusRuntimeReady>());
+    // SIRIUS_ESPRESSO=1 with ESPRESSO_SLICE_EAGER_INIT=1 opens the SmartSSD cards now, outside
+    // query timers; otherwise nothing happens.
+    sirius::op::scan::espresso_scan::on_extension_load();
   }
   logging_transaction.commit();
 }

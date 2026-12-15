@@ -95,6 +95,14 @@ class parquet_scan_core {
   [[nodiscard]] scan_filter_analysis const& filter_analysis() const { return _filter_analysis; }
   void record_resident_execution(filtered_table&) const;
   void set_decode_override(decode_fn decode) { _decode_override = std::move(decode); }
+  /// The replacement decoder reads the files itself (Espresso's SmartSSD decoder), so this scan's
+  /// splits carry no read-ahead hints: the scan manager would otherwise read bytes nobody consumes.
+  void set_decoder_reads_files() noexcept { _decoder_reads_files = true; }
+  /// Row groups of each slice of @p split, in rg_slices order, that a read takes once the dynamic
+  /// filters' key ranges rule row groups out: the choice decode_metadata_to_table makes, so a
+  /// replacement decoder reads no more than the cuDF reader would.
+  [[nodiscard]] std::vector<std::vector<cudf::size_type>> key_range_row_groups(
+    parquet_split_info const& split) const;
 
  private:
   filtered_table decode_metadata_to_table(scan_info const&,
@@ -105,6 +113,7 @@ class parquet_scan_core {
                                           expression_query_policy,
                                           scan_execution_context);
   decode_fn _decode_override;
+  bool _decoder_reads_files = false;
   std::once_flag _materializer_once;
   std::shared_ptr<certified_mapping const> _default_mapping;
   std::optional<default_reader> _default_reader;
