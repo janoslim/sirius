@@ -72,8 +72,12 @@ struct case_vector {
   bool cpu_ok = false;
   std::string cpu_error;
   std::vector<expected_column> expected;
-  /// Card pages of each output encoding in the case (index = EncKind 0..6), and raw pages per Parquet encoding.
+  /// Card pages of each output encoding in the case (index = EncKind 0..6).
   std::vector<uint64_t> page_kinds;
+  /// A limit of the GPU path: the GPU must report this error code (0: compare with the CPU instead).
+  int32_t expected_gpu_error = 0;
+  /// A malformed case: the CPU must reject it (else the corruption did not take) and so must the GPU.
+  bool expect_cpu_reject = false;
 };
 
 /// Build every case and run the CPU unpacker on it.

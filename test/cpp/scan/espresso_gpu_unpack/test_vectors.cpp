@@ -106,6 +106,9 @@ std::vector<uint8_t> rle_hybrid(std::vector<uint32_t> const& values, uint32_t wi
       if (r >= 8 && take > 0) { break; }
       take += std::min<size_t>(r, 64 - take);
     }
+    // Every group of a bit-packed run holds 8 values the decoder reads, so only the stream's last run may end in
+    // padding: round the run up to whole groups with the values that follow.
+    take = std::min(((take + 7) / 8) * 8, values.size() - i);
     size_t const groups = (take + 7) / 8;
     put_uleb(out, (static_cast<uint64_t>(groups) << 1) | 1u);
     std::vector<uint64_t> packed(groups * 8, 0);
@@ -245,7 +248,7 @@ column_rows make_rows(column_spec const& spec, uint32_t rows, uint64_t seed)
     out.strings.resize(rows);
     for (uint32_t r = 0; r < rows; ++r) {
       uint32_t const kind = (r / 211) % 4;
-      size_t const length = kind == 0 ? rng() % 12 : kind == 1 ? 20 + rng() % 60 : kind == 2 ? 0 : 150 + rng() % 200;
+      size_t const length = kind == 0 ? rng() % 12 : kind == 1 ? 20 + rng() % 60 : kind == 2 ? 0 : 60 + rng() % 140;
       std::string s;
       for (size_t k = 0; k < length; ++k) {
         // Repeating text (Snappy copies, overlapping ones too) mixed with random letters (literals).
@@ -564,12 +567,26 @@ struct case_spec {
   int survivor_pattern = 0;
   /// Corrupt the built case so the CPU must reject it (malformed-input cases).
   std::function<void(case_vector&)> corrupt;
+  /// A limit of the GPU path: the GPU must report this `error_code` value (0: none).
+  int32_t expected_gpu_error;
 };
 
 /// A well-formed case: two MiniRGs (6144 and 4000 rows), striped survivors, no corruption.
 case_spec well_formed(std::string name, std::string covers, std::vector<column_spec> columns)
 {
-  return case_spec{std::move(name), std::move(covers), std::move(columns), {6144, 4000}, 0, nullptr};
+  return case_spec{std::move(name), std::move(covers), std::move(columns), {6144, 4000}, 0, nullptr, 0};
+}
+
+/// A malformed case: one MiniRG of 6144 rows, `corrupt` makes the CPU reject it.
+case_spec malformed(std::string name, std::string covers, column_spec column, std::function<void(case_vector&)> corrupt)
+{
+  return case_spec{std::move(name), std::move(covers), {std::move(column)}, {6144}, 0, std::move(corrupt), 0};
+}
+
+/// A case the GPU path refuses by design with `code`.
+case_spec gpu_limit(std::string name, std::string covers, column_spec column, int32_t code)
+{
+  return case_spec{std::move(name), std::move(covers), {std::move(column)}, {6144}, 0, nullptr, code};
 }
 
 case_vector build_case(case_spec const& spec, uint64_t seed)
@@ -593,6 +610,8 @@ case_vector build_case(case_spec const& spec, uint64_t seed)
     }
   }
   if (spec.corrupt) { spec.corrupt(c); }
+  c.expected_gpu_error = spec.expected_gpu_error;
+  c.expect_cpu_reject  = static_cast<bool>(spec.corrupt);
   cpu_unpack(&c);
   return c;
 }
@@ -605,7 +624,7 @@ page_plan raw() { return page_plan{vs::ENC_RAW_BYPASS}; }
 /// Every lane layout of a fixed-width output encoding, plus raw pages in between.
 std::vector<page_plan> fixed_card_plans()
 {
-  return {card(vs::ENC_FIXED_PLAIN, vs::VEC_SCALAR), card(vs::ENC_FIXED_PLAIN, vs::VEC_AVX2_256),
+  return {card(vs::ENC_FIXED_PLAIN, vs::VEC_SCALAR), raw(), card(vs::ENC_FIXED_PLAIN, vs::VEC_AVX2_256),
           card(vs::ENC_FIXED_PLAIN, vs::VEC_AVX512_512), card(vs::ENC_DELTA_FOR, vs::VEC_SCALAR),
           card(vs::ENC_DELTA_FOR, vs::VEC_AVX2_256), card(vs::ENC_DELTA_FOR, vs::VEC_AVX512_512),
           miniblock(vs::VEC_SCALAR), miniblock(vs::VEC_AVX2_256), miniblock(vs::VEC_AVX512_512), raw()};
@@ -651,7 +670,7 @@ column_spec string_column(bool nullable, int32_t raw_encoding, int32_t codec, ui
   c.nullable     = nullable;
   c.raw_encoding = raw_encoding;
   c.codec        = codec;
-  c.page_sizes   = {512, 1024, 300, 900};
+  c.page_sizes   = {256, 300, 128, 290};
   c.plans        = {card(vs::ENC_STR_STREAM, vs::VEC_SCALAR), packed_stream(), raw()};
   if (!nullable) { c.plans.push_back(card(vs::ENC_SNAPPY_STR, vs::VEC_SCALAR)); }
   c.seed = seed;
@@ -731,26 +750,24 @@ std::vector<case_vector> build_cases()
   }
 
   // Malformed cases: the CPU rejects each, so the GPU must report an error too.
-  auto one_column = [](column_spec c) { return std::vector<column_spec>{c}; };
-  specs.push_back({"bad_footer_magic", "malformed: footer magic", one_column(fixed_column(k_int32, false, k_dbp, k_snappy, 201)), {6144},
-                   0, [](case_vector& c) { c.columns[0].segments[0].chunk[c.columns[0].segments[0].chunk.size() - 64] ^= 0xFF; }});
-  specs.push_back({"bad_dictionary_code", "malformed: ENC_DICT_BP code past a truncated hardware dictionary",
-                   one_column(dictionary_column(k_int32, false, 1, k_snappy, 202)), {6144}, 0, [](case_vector& c) {
+  specs.push_back(malformed("bad_footer_magic", "malformed: footer magic", fixed_column(k_int32, false, k_dbp, k_snappy, 201), [](case_vector& c) { c.columns[0].segments[0].chunk[c.columns[0].segments[0].chunk.size() - 64] ^= 0xFF; }));
+  specs.push_back(malformed("bad_dictionary_code", "malformed: ENC_DICT_BP code past a truncated hardware dictionary",
+                   dictionary_column(k_int32, false, 1, k_snappy, 202), [](case_vector& c) {
                      // Shrink the dictionary by one entry (4 bytes); the codes keep reaching the last entry.
                      auto& seg = c.columns[0].segments[0];
                      vs::ChunkFooter f = footer_of(seg);
                      f.dict_bytes -= 4;
                      std::memcpy(seg.chunk.data() + seg.chunk.size() - 64, &f, 64);
-                   }});
-  specs.push_back({"bad_string_lengths", "malformed: ENC_STR_STREAM lengths not adding up to the string bytes",
-                   one_column(string_column(false, k_dlba, k_snappy, 203)), {6144}, 0, [](case_vector& c) {
+                   }));
+  specs.push_back(malformed("bad_string_lengths", "malformed: ENC_STR_STREAM lengths not adding up to the string bytes",
+                   string_column(false, k_dlba, k_snappy, 203), [](case_vector& c) {
                      auto& seg = c.columns[0].segments[0];
                      vs::PageDirectoryEntry* e = find_page(seg, vs::ENC_STR_STREAM);
                      vs::ChunkFooter f = footer_of(seg);
                      if (e != nullptr && !(e->flags & vs::FLAG_PACKED_STR_LENGTHS)) { seg.chunk[f.aux_offset + e->aux_offset] += 1; }
-                   }});
-  specs.push_back({"bad_snappy_string", "malformed: ENC_SNAPPY_STR stream whose first tag copies before the output",
-                   one_column(string_column(false, k_dlba, k_snappy, 204)), {6144}, 0, [](case_vector& c) {
+                   }));
+  specs.push_back(malformed("bad_snappy_string", "malformed: ENC_SNAPPY_STR stream whose first tag copies before the output",
+                   string_column(false, k_dlba, k_snappy, 204), [](case_vector& c) {
                      auto& seg = c.columns[0].segments[0];
                      vs::PageDirectoryEntry* e = find_page(seg, vs::ENC_SNAPPY_STR);
                      vs::ChunkFooter f = footer_of(seg);
@@ -759,18 +776,18 @@ std::vector<case_vector> build_cases()
                      size_t head = 0;
                      while (stream[head] & 0x80u) { ++head; }
                      stream[head + 1] = 0x01;  // copy-1 tag, offset high bits 0: offset = next byte, before any output
-                   }});
-  specs.push_back({"bad_raw_snappy", "malformed: raw page Snappy stream cut short",
-                   one_column(fixed_column(k_int32, false, k_dbp, k_snappy, 205)), {6144}, 0, [](case_vector& c) {
+                   }));
+  specs.push_back(malformed("bad_raw_snappy", "malformed: raw page Snappy stream cut short",
+                   fixed_column(k_int32, false, k_dbp, k_snappy, 205), [](case_vector& c) {
                      auto& seg = c.columns[0].segments[0];
                      vs::PageDirectoryEntry* e = find_page(seg, vs::ENC_RAW_BYPASS);
                      vs::ChunkFooter f = footer_of(seg);
                      if (e == nullptr) { return; }
                      uint8_t* stream = seg.chunk.data() + f.vec_offset + e->vec_offset;
                      stream[0] = static_cast<uint8_t>(stream[0] + 1);  // declared length one byte longer
-                   }});
-  specs.push_back({"bad_validity_popcount", "malformed: validity bitmap marking one row more than non_null_survivors",
-                   one_column(fixed_column(k_int32, true, k_dbp, k_snappy, 206)), {6144}, 0, [](case_vector& c) {
+                   }));
+  specs.push_back(malformed("bad_validity_popcount", "malformed: validity bitmap marking one row more than non_null_survivors",
+                   fixed_column(k_int32, true, k_dbp, k_snappy, 206), [](case_vector& c) {
                      auto& seg = c.columns[0].segments[0];
                      vs::ChunkFooter f = footer_of(seg);
                      auto* dir = reinterpret_cast<vs::PageDirectoryEntry*>(seg.chunk.data() + f.dir_offset);
@@ -787,9 +804,9 @@ std::vector<case_vector> build_cases()
                          }
                        }
                      }
-                   }});
-  specs.push_back({"bad_miniblock_offset", "malformed: ENC_DELTA_FOR miniblock offset off by 64 bytes",
-                   one_column(fixed_column(k_int64, false, k_dbp, k_snappy, 207)), {6144}, 0, [](case_vector& c) {
+                   }));
+  specs.push_back(malformed("bad_miniblock_offset", "malformed: ENC_DELTA_FOR miniblock offset off by 64 bytes",
+                   fixed_column(k_int64, false, k_dbp, k_snappy, 207), [](case_vector& c) {
                      auto& seg = c.columns[0].segments[0];
                      vs::ChunkFooter f = footer_of(seg);
                      auto* dir = reinterpret_cast<vs::PageDirectoryEntry*>(seg.chunk.data() + f.dir_offset);
@@ -804,9 +821,9 @@ std::vector<case_vector> build_cases()
                          return;
                        }
                      }
-                   }});
-  specs.push_back({"bad_raw_survivors", "malformed: raw page whose directory survivors disagree with the bitmap",
-                   one_column(fixed_column(k_int32, false, k_plain, k_uncompressed, 208)), {6144}, 0, [](case_vector& c) {
+                   }));
+  specs.push_back(malformed("bad_raw_survivors", "malformed: raw page whose directory survivors disagree with the bitmap",
+                   fixed_column(k_int32, false, k_plain, k_uncompressed, 208), [](case_vector& c) {
                      auto& seg = c.columns[0].segments[0];
                      vs::ChunkFooter f = footer_of(seg);
                      auto* dir = reinterpret_cast<vs::PageDirectoryEntry*>(seg.chunk.data() + f.dir_offset);
@@ -822,14 +839,20 @@ std::vector<case_vector> build_cases()
                          }
                        }
                      }
-                   }});
+                   }));
   {
     column_spec no_header = fixed_column(k_int32, false, k_dbp, k_snappy, 209);
     no_header.single_v1   = false;
-    specs.push_back({"raw_page_needs_file_header",
-                     "GPU limit: raw page in a chunk without a single DATA_PAGE V1 encoding (the CPU reads the header "
-                     "from the file, which this test does not have)",
-                     one_column(no_header), {6144}, 0, nullptr});
+    specs.push_back(gpu_limit("raw_page_needs_file_header",
+                              "GPU limit: raw page in a chunk without a single DATA_PAGE V1 encoding (the CPU reads the "
+                              "header from the file, which this test does not have)",
+                              no_header, 19));
+    column_spec big_pages = string_column(false, k_dlba, k_snappy, 210);
+    big_pages.page_sizes  = {4000};
+    big_pages.plans       = {raw()};
+    specs.push_back(gpu_limit("raw_page_over_staging",
+                              "GPU limit: a raw page decompressing to more than the 72 KiB shared-memory staging",
+                              big_pages, 22));
   }
 
   std::vector<case_vector> cases;

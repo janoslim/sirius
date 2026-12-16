@@ -24,7 +24,8 @@
 //   and compares byte for byte: values, null-mask bits, null counts, string offsets and characters.
 //   Two runs per well-formed case: (1) native widths at row 0; (2) the narrowing conversions at row 37 after a
 //   prefilled string prefix of 1000 characters, with guard bytes before and around the rows checked untouched.
-//   A malformed case passes when both the CPU and the GPU reject it.
+//   A malformed case passes when both the CPU and the GPU reject it; a GPU-limit case when the GPU reports the
+//   limit's error code.
 //
 // Input : none (no card, no file). Needs one GPU.
 // Output: one PASS/FAIL line per case and run, a per-encoding page count of the passing cases, exit status 1 on a
@@ -358,17 +359,19 @@ int main()
   std::vector<uint64_t> passed_pages(7, 0);
   std::vector<case_vector> const cases = gpu_unpack_test::build_cases();
   for (case_vector const& c : cases) {
-    bool const malformed = !c.cpu_ok;
     std::string pages;
     for (size_t k = 0; k < c.page_kinds.size(); ++k) {
       if (c.page_kinds[k] > 0) { pages += std::string(pages.empty() ? "" : ", ") + gpu_unpack_test::encoding_name(k) + "=" + std::to_string(c.page_kinds[k]); }
     }
+    std::string const cpu = c.cpu_ok ? std::string("ok") : "rejects (" + c.cpu_error + ")";
     std::printf("CASE %s: %s\n  rows=%llu pages: %s\n  cpu: %s\n", c.name.c_str(), c.covers.c_str(),
-                static_cast<unsigned long long>(c.surviving_rows), pages.c_str(),
-                malformed ? ("rejects (" + c.cpu_error + ")").c_str() : "ok");
-    bool case_ok = true;
+                static_cast<unsigned long long>(c.surviving_rows), pages.c_str(), cpu.c_str());
+    // Three kinds of case: a GPU limit (the GPU must report its code), a malformed chunk (both must reject), and a
+    // well-formed one (the CPU must accept it and the GPU must give the same bytes).
+    bool const compare = c.expected_gpu_error == 0 && !c.expect_cpu_reject;
+    bool case_ok       = true;
     for (bool narrow : {false, true}) {
-      if (malformed && narrow) { continue; }
+      if (!compare && narrow) { continue; }
       run_outcome o;
       try {
         o = run_gpu(c, narrow);
@@ -377,19 +380,27 @@ int main()
       }
       bool pass = false;
       std::string detail;
-      if (malformed) {
-        pass   = !o.unpacked;
-        detail = o.unpacked ? "GPU accepted a chunk the CPU rejects" : ("GPU rejects: " + o.gpu_error);
+      if (c.expected_gpu_error != 0) {
+        std::string const code = "(code " + std::to_string(c.expected_gpu_error) + ",";
+        pass   = !o.unpacked && o.gpu_error.find(code) != std::string::npos;
+        detail = o.unpacked ? "GPU accepted it" : ("GPU reports: " + o.gpu_error);
+      } else if (c.expect_cpu_reject) {
+        pass   = !c.cpu_ok && !o.unpacked;
+        detail = c.cpu_ok      ? "the corruption did not take: the CPU accepts the chunk"
+                 : o.unpacked ? "GPU accepted a chunk the CPU rejects"
+                              : ("GPU rejects: " + o.gpu_error);
       } else {
-        pass   = o.unpacked && o.mismatch.empty();
-        detail = !o.unpacked ? ("GPU error: " + o.gpu_error) : (o.mismatch.empty() ? "byte-identical to CPU" : o.mismatch);
+        pass   = c.cpu_ok && o.unpacked && o.mismatch.empty();
+        detail = !c.cpu_ok    ? "the CPU rejects a well-formed case (test vector defect)"
+                 : !o.unpacked ? ("GPU error: " + o.gpu_error)
+                               : (o.mismatch.empty() ? "byte-identical to CPU" : o.mismatch);
       }
       std::printf("  %s %s: %s\n", pass ? "PASS" : "FAIL", narrow ? "narrowed outputs at row 37" : "native outputs at row 0",
                   detail.c_str());
       case_ok = case_ok && pass;
     }
     if (!case_ok) { ++failures; }
-    if (case_ok && !malformed) {
+    if (case_ok && compare) {
       for (size_t k = 0; k < c.page_kinds.size(); ++k) { passed_pages[k] += c.page_kinds[k]; }
     }
   }
