@@ -333,22 +333,29 @@ std::unique_ptr<scan::parquet_ingestible_table_info> bigint_scan_of(std::string 
   return info;
 }
 
-/// The splits of @p ingestible, as the scan manager would emit them.
+/// The splits of @p ingestible, as the scan manager would emit them. They are held in shared
+/// pointers, as the scan operator holds them (sirius_gpu_scan_operator_data): only then does
+/// parquet_scan_core hand the decoder the split's own scan_info (prepared_split::info comes from
+/// weak_from_this), which the Espresso decoder needs for the dynamic filters' key ranges.
 template <class Ingestible>
-std::vector<std::unique_ptr<scan::scan_info>> splits_of(Ingestible& ingestible)
+std::vector<std::shared_ptr<scan::scan_info>> splits_of(Ingestible& ingestible)
 {
   auto ioctx     = sirius::test::make_test_local_ioctx();
   auto prepare   = ingestible.next_split_provider([ioctx](std::string_view) { return ioctx; });
   auto coalescer = ingestible.create_batch_coalescer();
-  auto splits    = coalescer->push(prepare({}));
+  auto emitted   = coalescer->push(prepare({}));
   for (auto& split : coalescer->flush()) {
-    splits.push_back(std::move(split));
+    emitted.push_back(std::move(split));
+  }
+  std::vector<std::shared_ptr<scan::scan_info>> splits;
+  for (auto& split : emitted) {
+    splits.push_back(std::shared_ptr<scan::scan_info>(std::move(split)));
   }
   return splits;
 }
 
 /// Bytes the splits ask the read-ahead for.
-std::size_t hinted_bytes(std::vector<std::unique_ptr<scan::scan_info>> const& splits)
+std::size_t hinted_bytes(std::vector<std::shared_ptr<scan::scan_info>> const& splits)
 {
   std::size_t bytes = 0;
   for (auto const& split : splits) {
@@ -364,7 +371,7 @@ std::size_t hinted_bytes(std::vector<std::unique_ptr<scan::scan_info>> const& sp
 /// The scan output of every split of @p ingestible, one column of ids on the host.
 template <class Ingestible>
 std::vector<int64_t> scan_ids(Ingestible& ingestible,
-                              std::vector<std::unique_ptr<scan::scan_info>> const& splits,
+                              std::vector<std::shared_ptr<scan::scan_info>> const& splits,
                               cucascade::memory::memory_space& space,
                               rmm::cuda_stream& stream)
 {
