@@ -66,7 +66,7 @@ struct scan_state {
   std::vector<cudf::data_type> column_types;
   /// Every pushed filter is applied exactly on the cards, so the batch is ROW_FILTERED.
   bool filters_exact_on_cards = false;
-  /// Threads that unpack the session's row groups (`ESPRESSO_SIRIUS_UNPACK_THREADS`, design 4.4).
+  /// Threads that unpack the session's row groups (`SIRIUS_ESPRESSO_UNPACK_THREADS`, design 4.4).
   unsigned unpack_threads = 4;
 };
 

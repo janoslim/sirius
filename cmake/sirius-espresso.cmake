@@ -3,13 +3,22 @@
 #
 # Builds src/op/scan/espresso and the TableFilterSet lowering module of Espresso's
 # DuckDB extension into the Sirius library, and links Espresso's prebuilt host
-# runtime. Both come from one commit of the cpu-smartssd-olap repository:
+# runtime. Both come from the cpu-smartssd-olap repository:
 #
-#   ESPRESSO_SOURCE_DIR       a checkout (or `git archive`) holding host-runtime/ and
-#                             fpga-offloading/five-stage-page-core/ of that commit
-#   ESPRESSO_RUNTIME_LIBRARY  libslice_host_runtime.so built from the same commit
-#                             (host-runtime/scripts/offline_check_d703.sh builds it)
+#   ESPRESSO_SOURCE_DIR       a source tree holding host-runtime/scan-runtime/ (the runtime's
+#                             public header and the headers it includes),
+#                             host-runtime/duckdb-common/ (the filter lowering) and the format
+#                             model headers under fpga-offloading/five-stage-page-core/
+#   ESPRESSO_RUNTIME_LIBRARY  libslice_host_runtime.so built from the commit whose
+#                             host-runtime/scan-runtime/ headers are in ESPRESSO_SOURCE_DIR
+#                             (the runtime's mango release build makes it)
 #   ESPRESSO_XRT_LIBRARY_DIR  where the runtime finds libxrt_coreutil.so.2 when linking
+#
+# Why the header commit must be the library's: RowGroupScanStats, RowGroupScanResult and the
+# session API cross the library boundary by value, so a header from another commit can change
+# their layout silently. duckdb-common/ may come from another commit (it was split out of the
+# DuckDB extension in commit ac1c3baf, after which the runtime branches never touched it) as long
+# as it compiles against those headers; the build folder records where each file came from.
 #
 # Pass them through the Makefile, for example:
 #   pixi run make SIRIUS_CMAKE_FLAGS="<defaults> -DESPRESSO_SOURCE_DIR=... -DESPRESSO_RUNTIME_LIBRARY=..."
