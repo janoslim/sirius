@@ -1638,24 +1638,29 @@ void unpacker::enqueue_decode(cudaStream_t stream)
   }
   finalize_kernel<<<1, k_block_threads, 0, stream>>>(ctx);
   check_launch("finalize");
-  if (_page_count == 0) { return; }
 
   // Step 3: fixed-width columns (card pages, then raw pages).
-  fixed_pages_kernel<<<_page_count, k_block_threads, 0, stream>>>(ctx);
-  check_launch("fixed pages");
-  raw_pages_kernel<<<_page_count, k_block_threads, raw_shared, stream>>>(ctx, 0u);
-  check_launch("raw fixed pages");
+  if (_page_count > 0) {
+    fixed_pages_kernel<<<_page_count, k_block_threads, 0, stream>>>(ctx);
+    check_launch("fixed pages");
+    raw_pages_kernel<<<_page_count, k_block_threads, raw_shared, stream>>>(ctx, 0u);
+    check_launch("raw fixed pages");
+  }
   if (_string_columns == 0) { return; }
 
-  // Step 4: string lengths and null masks, then the offsets.
-  string_pages_kernel<<<_page_count, k_block_threads, 0, stream>>>(ctx, 0u);
-  check_launch("string lengths");
-  raw_pages_kernel<<<_page_count, k_block_threads, raw_shared, stream>>>(ctx, 1u);
-  check_launch("raw string lengths");
+  // Step 4: string lengths and null masks, then the offsets (the bases also start a row group without pages).
+  if (_page_count > 0) {
+    string_pages_kernel<<<_page_count, k_block_threads, 0, stream>>>(ctx, 0u);
+    check_launch("string lengths");
+    raw_pages_kernel<<<_page_count, k_block_threads, raw_shared, stream>>>(ctx, 1u);
+    check_launch("raw string lengths");
+  }
   string_bases_kernel<<<_column_count, k_block_threads, 0, stream>>>(ctx);
   check_launch("string bases");
-  string_offsets_kernel<<<_page_count, k_block_threads, 0, stream>>>(ctx);
-  check_launch("string offsets");
+  if (_page_count > 0) {
+    string_offsets_kernel<<<_page_count, k_block_threads, 0, stream>>>(ctx);
+    check_launch("string offsets");
+  }
 }
 
 void unpacker::enqueue_string_characters(std::span<column_output const> outputs, cudaStream_t stream)
