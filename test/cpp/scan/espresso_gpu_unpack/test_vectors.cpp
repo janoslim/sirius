@@ -389,13 +389,45 @@ std::vector<uint8_t> pack_bitmap(std::vector<bool> const& bits)
   return out;
 }
 
-/// Build one column chunk of card output and count its pages per kind into `kinds`.
+/// A name for the kind of page `p` is, for the coverage tally: output encoding, lane layout or Parquet encoding,
+/// codec, NULLs, survival.
+std::string page_variant(column_spec const& spec, vs::EncodedPageInput const& p)
+{
+  static char const* types[] = {"INT32", "INT64", "BYTE_ARRAY", "BOOLEAN"};
+  static char const* modes[] = {"scalar", "AVX2", "AVX-512"};
+  std::string v = std::string(types[spec.type]) + " " + gpu_unpack_test::encoding_name(p.meta.enc_kind);
+  if (p.meta.enc_kind == vs::ENC_EMPTY) { return v; }
+  if (p.meta.enc_kind == vs::ENC_RAW_BYPASS) {
+    int32_t const e = spec.dictionary ? k_rle_dictionary : spec.raw_encoding;
+    v += e == k_plain ? " PLAIN" : e == k_rle ? " RLE" : e == k_dbp ? " DELTA_BINARY_PACKED" : e == k_dlba ? " DELTA_LENGTH_BYTE_ARRAY" : " RLE_DICTIONARY";
+    v += spec.codec == k_snappy ? " snappy" : " uncompressed";
+  } else if (p.meta.enc_kind != vs::ENC_STR_STREAM && p.meta.enc_kind != vs::ENC_SNAPPY_STR) {
+    v += std::string(" ") + modes[p.meta.vector_width_mode];
+  }
+  if (p.meta.flags & vs::FLAG_HAS_MINIBLOCK_TABLE) { v += " miniblocks"; }
+  if (p.meta.flags & vs::FLAG_PACKED_STR_LENGTHS) { v += " length-groups"; }
+  if (spec.dictionary) { v += spec.dictionary == 1 ? " dict=hardware" : spec.dictionary == 2 ? " dict=bypassed" : " dict=bypassed+snappy"; }
+  if (spec.nullable) { v += " nullable"; }
+  v += (p.meta.flags & vs::FLAG_ALL_SURVIVE) ? " all-rows-survive" : " some-rows-survive";
+  return v;
+}
+
+/// Pages of a finished chunk.
+uint32_t footer_pages(segment_vector const& segment)
+{
+  vs::ChunkFooter f{};
+  std::memcpy(&f, segment.chunk.data() + segment.chunk.size() - sizeof(f), sizeof(f));
+  return f.page_count;
+}
+
+/// Build one column chunk of card output; count its pages into `c`'s tallies.
 segment_vector build_segment(column_spec const& spec,
                              column_rows const& data,
                              std::vector<uint8_t> const& survivors,
                              uint32_t rows,
                              uint64_t seed,
-                             std::vector<uint64_t>* kinds)
+                             uint32_t plan_offset,
+                             case_vector* c)
 {
   std::vector<vs::EncodedPageInput> pages;
   bool const is_32bit   = spec.type != k_int64;
@@ -403,7 +435,8 @@ segment_vector build_segment(column_spec const& spec,
   uint32_t first = 0, page = 0;
   while (first < rows) {
     uint32_t const count = std::min(spec.page_sizes[page % spec.page_sizes.size()], rows - first);
-    page_plan const& plan = spec.plans[page % spec.plans.size()];
+    // The plans continue across the MiniRGs of a column (`plan_offset`), so short chunks still reach every plan.
+    page_plan const& plan = spec.plans[(page + plan_offset) % spec.plans.size()];
     // Survivors and their dense (non-NULL) values.
     std::vector<bool> survivor_valid;
     std::vector<int64_t> dense_values;
@@ -468,7 +501,8 @@ segment_vector build_segment(column_spec const& spec,
       p = vs::pack_fixed_page(page, first, count, 0, static_cast<vs::EncKind>(plan.kind), static_cast<vs::VectorWidthMode>(plan.mode),
                               page_32bit, plan.miniblocks, dense_values, surviving, validity, k_stored, {});
     }
-    ++(*kinds)[p.meta.enc_kind];
+    ++c->page_kinds[p.meta.enc_kind];
+    ++c->page_variants[page_variant(spec, p)];
     pages.push_back(p);
     first += count;
     ++page;
@@ -597,6 +631,7 @@ case_vector build_case(case_spec const& spec, uint64_t seed)
   c.page_kinds.assign(7, 0);
   c.columns.resize(spec.columns.size());
   for (size_t col = 0; col < spec.columns.size(); ++col) { c.columns[col].hw_type = spec.columns[col].type; }
+  std::vector<uint32_t> plan_offset(spec.columns.size(), 0);
   for (size_t s = 0; s < spec.segment_rows.size(); ++s) {
     uint32_t const rows = spec.segment_rows[s];
     std::vector<uint8_t> const survivors = make_survivors(rows, seed * 131 + s, spec.survivor_pattern);
@@ -604,7 +639,8 @@ case_vector build_case(case_spec const& spec, uint64_t seed)
     for (size_t col = 0; col < spec.columns.size(); ++col) {
       column_spec const& cs  = spec.columns[col];
       column_rows const data = make_rows(cs, rows, seed * 977 + col * 31 + s);
-      segment_vector seg     = build_segment(cs, data, survivors, rows, seed + col * 7 + s, &c.page_kinds);
+      segment_vector seg     = build_segment(cs, data, survivors, rows, seed + col * 7 + s, plan_offset[col], &c);
+      plan_offset[col] += static_cast<uint32_t>(footer_pages(seg));
       seg.leaf_idx           = static_cast<uint32_t>(col);
       c.columns[col].segments.push_back(std::move(seg));
     }
@@ -805,8 +841,10 @@ std::vector<case_vector> build_cases()
                        }
                      }
                    }));
+  column_spec miniblock_pages = fixed_column(k_int64, false, k_dbp, k_snappy, 207);
+  miniblock_pages.plans       = {miniblock(vs::VEC_AVX512_512), miniblock(vs::VEC_AVX2_256)};
   specs.push_back(malformed("bad_miniblock_offset", "malformed: ENC_DELTA_FOR miniblock offset off by 64 bytes",
-                   fixed_column(k_int64, false, k_dbp, k_snappy, 207), [](case_vector& c) {
+                   miniblock_pages, [](case_vector& c) {
                      auto& seg = c.columns[0].segments[0];
                      vs::ChunkFooter f = footer_of(seg);
                      auto* dir = reinterpret_cast<vs::PageDirectoryEntry*>(seg.chunk.data() + f.dir_offset);

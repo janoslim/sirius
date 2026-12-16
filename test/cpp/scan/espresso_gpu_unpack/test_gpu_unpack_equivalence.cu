@@ -41,6 +41,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -357,6 +358,7 @@ int main()
 {
   int failures = 0;
   std::vector<uint64_t> passed_pages(7, 0);
+  std::map<std::string, uint64_t> passed_variants;
   std::vector<case_vector> const cases = gpu_unpack_test::build_cases();
   for (case_vector const& c : cases) {
     std::string pages;
@@ -402,6 +404,7 @@ int main()
     if (!case_ok) { ++failures; }
     if (case_ok && compare) {
       for (size_t k = 0; k < c.page_kinds.size(); ++k) { passed_pages[k] += c.page_kinds[k]; }
+      for (auto const& [variant, count] : c.page_variants) { passed_variants[variant] += count; }
     }
   }
   std::printf("SUMMARY: %zu cases, %d failed\n", cases.size(), failures);
@@ -409,6 +412,10 @@ int main()
   for (size_t k = 0; k < passed_pages.size(); ++k) {
     std::printf(" %s=%llu", gpu_unpack_test::encoding_name(k), static_cast<unsigned long long>(passed_pages[k]));
   }
-  std::printf("\n%s\n", failures == 0 ? "ALL_PASS" : "SOME_FAILED");
+  std::printf("\npage variants of well-formed passing cases (byte-identical to the CPU):\n");
+  for (auto const& [variant, count] : passed_variants) {
+    std::printf("  %6llu  %s\n", static_cast<unsigned long long>(count), variant.c_str());
+  }
+  std::printf("%s\n", failures == 0 ? "ALL_PASS" : "SOME_FAILED");
   return failures == 0 ? 0 : 1;
 }

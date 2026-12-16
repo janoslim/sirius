@@ -30,6 +30,7 @@
 // Inputs / Outputs: none / the cases of `build_cases()`.
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,8 @@ struct case_vector {
   std::vector<expected_column> expected;
   /// Card pages of each output encoding in the case (index = EncKind 0..6).
   std::vector<uint64_t> page_kinds;
+  /// Pages per variant (column type, output encoding, lane layout or Parquet encoding, codec, NULLs, survival).
+  std::map<std::string, uint64_t> page_variants;
   /// A limit of the GPU path: the GPU must report this error code (0: compare with the CPU instead).
   int32_t expected_gpu_error = 0;
   /// A malformed case: the CPU must reject it (else the corruption did not take) and so must the GPU.
