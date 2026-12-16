@@ -64,6 +64,7 @@ target_sources(
   sirius_objects
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_columns.cpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_decoder.cpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_gpu_landing_check.cpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_scan.cpp"
           "${_espresso_lowering_dir}/table_filter_lowering.cpp")
 target_include_directories(sirius_objects PRIVATE ${_espresso_include_dirs})

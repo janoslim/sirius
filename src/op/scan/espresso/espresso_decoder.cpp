@@ -17,6 +17,7 @@
 #include "op/scan/espresso/espresso_decoder.hpp"
 
 #include "op/scan/espresso/espresso_columns.hpp"
+#include "op/scan/espresso/espresso_gpu_landing_check.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "op/scan/parquet_scan_types.hpp"
 
@@ -187,6 +188,8 @@ decode_result decode_split(scan_state const& state,
   std::vector<std::shared_ptr<slice_rt::RowGroupScanResult>> results;
   if (!requested.requests.empty()) {
     auto const started = std::chrono::steady_clock::now();
+    // Card check mode (SIRIUS_ESPRESSO_GPU_LANDING_CHECK): lend the GPU buffers before the first session opens a card.
+    prepare_gpu_landing_check(stream, mr);
     auto& runtime      = slice_rt::SliceHostRuntime::shared_instance();
     auto session       = runtime.create_scan_session(requested.requests,
                                                /*preserve_string_dict=*/false,
