@@ -60,9 +60,19 @@ set(_espresso_include_dirs
     "${_espresso_model_dir}/slice-architecture/verilator-slice/model"
     "${_espresso_model_dir}/model")
 
+# The GPU unpacker (src/op/scan/espresso/gpu_unpack/) reads the directory the runtime publishes in
+# gpu_unpack_directory.hpp (runtime branch v59d-sirius-unpack-api and later).
+if(NOT EXISTS "${_espresso_runtime_dir}/gpu_unpack_directory.hpp")
+  message(
+    FATAL_ERROR
+      "ESPRESSO_SOURCE_DIR='${ESPRESSO_SOURCE_DIR}' has no gpu_unpack_directory.hpp (runtime branch v59d-sirius-unpack-api)"
+  )
+endif()
+
 target_sources(
   sirius_objects
-  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_columns.cpp"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/gpu_unpack/gpu_unpack.cu"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_columns.cpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_decoder.cpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_scan.cpp"
           "${_espresso_lowering_dir}/table_filter_lowering.cpp")
