@@ -30,7 +30,8 @@
 // Input : none (no card, no file). Needs one GPU.
 // Output: one PASS/FAIL line per case and run, a per-encoding page count of the passing cases, exit status 1 on a
 //         failure.
-// Run   : test_gpu_unpack_equivalence
+// Run   : test_gpu_unpack_equivalence                 (synthetic cases)
+//         test_gpu_unpack_equivalence --capture DIR...   (row groups a card run saved with ESPRESSO_STAGE4_DUMP_DIR)
 
 #include "op/scan/espresso/gpu_unpack/gpu_unpack.hpp"
 #include "test_vectors.hpp"
@@ -354,12 +355,29 @@ run_outcome run_gpu(case_vector const& c, bool narrow)
 
 }  // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+  // With `--capture DIR...` the cases are the row groups a card run saved (ESPRESSO_STAGE4_DUMP_DIR), not the
+  // synthetic ones.
+  std::vector<std::string> capture_roots;
+  for (int i = 1; i < argc; ++i) {
+    if (std::string(argv[i]) == "--capture") { continue; }
+    capture_roots.push_back(argv[i]);
+  }
+  bool const captured = argc > 1 && std::string(argv[1]) == "--capture";
+  if (argc > 1 && !captured) {
+    std::fprintf(stderr, "usage: test_gpu_unpack_equivalence [--capture DIR...]\n");
+    return 2;
+  }
   int failures = 0;
   std::vector<uint64_t> passed_pages(7, 0);
   std::map<std::string, uint64_t> passed_variants;
-  std::vector<case_vector> const cases = gpu_unpack_test::build_cases();
+  std::vector<case_vector> const cases =
+    captured ? gpu_unpack_test::load_captured_cases(capture_roots) : gpu_unpack_test::build_cases();
+  if (cases.empty()) {
+    std::printf("no cases\nSOME_FAILED\n");
+    return 1;
+  }
   for (case_vector const& c : cases) {
     std::string pages;
     for (size_t k = 0; k < c.page_kinds.size(); ++k) {

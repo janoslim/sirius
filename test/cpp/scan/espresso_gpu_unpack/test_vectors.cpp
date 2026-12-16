@@ -32,7 +32,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <sstream>
 #include <random>
 #include <stdexcept>
 
@@ -896,6 +899,151 @@ std::vector<case_vector> build_cases()
   std::vector<case_vector> cases;
   uint64_t seed = 1;
   for (auto const& spec : specs) { cases.push_back(build_case(spec, seed++)); }
+  return cases;
+}
+
+namespace {
+
+/// The whole file at `path`.
+std::vector<uint8_t> read_file(std::filesystem::path const& path)
+{
+  std::ifstream in(path, std::ios::binary);
+  if (!in) { throw std::runtime_error("cannot read " + path.string()); }
+  return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+/// Rows of a tab-separated file with a header line, as name -> value maps.
+std::vector<std::map<std::string, std::string>> read_table(std::filesystem::path const& path)
+{
+  std::ifstream in(path);
+  if (!in) { throw std::runtime_error("cannot read " + path.string()); }
+  std::string line;
+  std::vector<std::string> header;
+  std::vector<std::map<std::string, std::string>> rows;
+  auto split = [](std::string const& text) {
+    std::vector<std::string> fields;
+    std::stringstream stream(text);
+    std::string field;
+    while (std::getline(stream, field, '\t')) { fields.push_back(field); }
+    return fields;
+  };
+  if (std::getline(in, line)) { header = split(line); }
+  while (std::getline(in, line)) {
+    std::vector<std::string> const fields = split(line);
+    if (fields.size() != header.size()) { throw std::runtime_error("malformed line in " + path.string()); }
+    std::map<std::string, std::string> row;
+    for (size_t i = 0; i < fields.size(); ++i) { row[header[i]] = fields[i]; }
+    rows.push_back(row);
+  }
+  return rows;
+}
+
+/// Tally the pages of a captured chunk by variant (type, output encoding, lane layout or Parquet encoding, flags).
+void tally_captured_pages(segment_vector const& seg, case_vector* c)
+{
+  static char const* types[] = {"INT32", "INT64", "BYTE_ARRAY", "BOOLEAN"};
+  static char const* modes[] = {"scalar", "AVX2", "AVX-512"};
+  vs::ChunkFooter f{};
+  std::memcpy(&f, seg.chunk.data() + seg.chunk.size() - sizeof(f), sizeof(f));
+  if (f.magic != vs::CHUNK_FOOTER_MAGIC) { return; }
+  auto const* dir = reinterpret_cast<vs::PageDirectoryEntry const*>(seg.chunk.data() + f.dir_offset);
+  for (uint32_t p = 0; p < f.page_count; ++p) {
+    vs::PageDirectoryEntry const& e = dir[p];
+    if (e.enc_kind > vs::ENC_SNAPPY_STR) { continue; }
+    ++c->page_kinds[e.enc_kind];
+    std::string v = std::string(types[seg.hw_type & 3u]) + " " + encoding_name(e.enc_kind);
+    if (e.enc_kind == vs::ENC_RAW_BYPASS) {
+      int32_t const enc = seg.single_v1_encoding;
+      v += enc == k_plain ? " PLAIN" : enc == k_rle ? " RLE" : enc == k_dbp ? " DELTA_BINARY_PACKED"
+           : enc == k_dlba ? " DELTA_LENGTH_BYTE_ARRAY" : enc == k_rle_dictionary ? " RLE_DICTIONARY"
+           : enc == 2 ? " PLAIN_DICTIONARY" : " needs-file-header";
+      v += seg.codec == k_snappy ? " snappy" : " uncompressed";
+    } else if (e.enc_kind != vs::ENC_EMPTY && e.enc_kind != vs::ENC_STR_STREAM && e.enc_kind != vs::ENC_SNAPPY_STR) {
+      v += std::string(" ") + modes[e.vector_width_mode % 3u];
+    }
+    if (e.flags & vs::FLAG_HAS_MINIBLOCK_TABLE) { v += " miniblocks"; }
+    if (e.flags & vs::FLAG_PACKED_STR_LENGTHS) { v += " length-groups"; }
+    if (e.flags & vs::FLAG_HAS_VALIDITY_BITMAP) { v += " validity"; }
+    if (e.enc_kind != vs::ENC_EMPTY) {
+      v += (e.flags & vs::FLAG_ALL_SURVIVE) ? " all-rows-survive" : " some-rows-survive";
+    }
+    if (f.dict_bytes > 0) {
+      v += (f.chunk_flags & vs::CHUNK_FLAG_DICT_RAW_BYPASS)
+             ? ((f.chunk_flags & vs::CHUNK_FLAG_DICT_SNAPPY) ? " dict=bypassed+snappy" : " dict=bypassed")
+             : " dict=hardware";
+    }
+    ++c->page_variants[v];
+  }
+}
+
+}  // namespace
+
+std::vector<case_vector> load_captured_cases(std::vector<std::string> const& roots)
+{
+  namespace fs = std::filesystem;
+  std::vector<fs::path> groups;
+  for (auto const& root : roots) {
+    for (auto const& entry : fs::recursive_directory_iterator(root)) {
+      if (entry.is_directory() && entry.path().filename().string().rfind("rg-", 0) == 0) { groups.push_back(entry.path()); }
+    }
+  }
+  std::sort(groups.begin(), groups.end());
+  std::vector<case_vector> cases;
+  for (fs::path const& group : groups) {
+    case_vector c;
+    c.name = group.parent_path().filename().string() + "/" + group.filename().string();
+    c.page_kinds.assign(7, 0);
+    std::map<std::string, std::string> rg;
+    {
+      std::ifstream in(group / "row_group.tsv");
+      std::string key, value;
+      while (in >> key >> value) { rg[key] = value; }
+    }
+    c.covers = "captured card output: " + rg["file_path"] + " row group " + rg["rg_idx"] + ", rows " + rg["total_rows"] +
+               ", deferred string predicates " + rg["deferred_str_preds"] + ", preunpacked columns " +
+               rg["preunpacked_cols"] + ", key pass " + rg["key_pass"];
+    bool needs_header = false;
+    for (auto const& row : read_table(group / "segments.tsv")) {
+      size_t const column = std::stoul(row.at("column"));
+      if (c.columns.size() <= column) { c.columns.resize(column + 1); }
+      segment_vector seg;
+      seg.chunk                   = read_file(group / row.at("chunk_file"));
+      seg.bitmap                  = read_file(group / row.at("bitmap_file"));
+      seg.bitmap_rows             = static_cast<uint32_t>(std::stoul(row.at("bitmap_rows")));
+      seg.single_v1_encoding      = row.at("single_v1_ok") == "1" ? std::stoi(row.at("single_v1_encoding")) : -1;
+      seg.codec                   = std::stoi(row.at("codec"));
+      seg.nullable                = std::stoi(row.at("max_def")) > 0;
+      seg.dictionary_pages_proven = row.at("dictionary_pages_proven") == "1";
+      seg.hw_type                 = static_cast<uint8_t>(std::stoi(row.at("hw_type")));
+      seg.leaf_idx                = static_cast<uint32_t>(std::stoul(row.at("leaf_idx")));
+      if (seg.chunk.size() != std::stoull(row.at("chunk_bytes")) || seg.bitmap.size() != std::stoull(row.at("bitmap_bytes"))) {
+        throw std::runtime_error(group.string() + ": file sizes differ from segments.tsv");
+      }
+      c.columns[column].hw_type = seg.hw_type;
+      tally_captured_pages(seg, &c);
+      // A raw page of a chunk without the Stage-1 single-encoding proof needs the file's page header.
+      if (seg.single_v1_encoding < 0) {
+        vs::ChunkFooter f{};
+        std::memcpy(&f, seg.chunk.data() + seg.chunk.size() - sizeof(f), sizeof(f));
+        auto const* dir = reinterpret_cast<vs::PageDirectoryEntry const*>(seg.chunk.data() + f.dir_offset);
+        for (uint32_t p = 0; p < f.page_count; ++p) {
+          if (dir[p].enc_kind == vs::ENC_RAW_BYPASS && dir[p].surviving_rows > 0) { needs_header = true; }
+        }
+      }
+      c.columns[column].segments.push_back(std::move(seg));
+    }
+    // The CPU reference: every column of the captured row group, joined over its segments.
+    cpu_unpack(&c);
+    c.surviving_rows = c.cpu_ok && !c.expected.empty() ? c.expected[0].rows : std::stoull(rg["surviving_rows"]);
+    for (auto const& e : c.expected) {
+      if (e.rows != c.surviving_rows) {
+        c.cpu_ok    = false;
+        c.cpu_error = "columns of the captured row group have different row counts";
+      }
+    }
+    if (needs_header) { c.expected_gpu_error = 19; }
+    cases.push_back(std::move(c));
+  }
   return cases;
 }
 

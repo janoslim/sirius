@@ -86,6 +86,11 @@ struct case_vector {
 /// Build every case and run the CPU unpacker on it.
 std::vector<case_vector> build_cases();
 
+/// Load the row groups a card run saved with the runtime's ESPRESSO_STAGE4_DUMP_DIR (every `rg-*` folder below each
+/// of `roots`, in name order) and run the CPU unpacker on each. A chunk whose raw pages need the file's page header
+/// (no single DATA_PAGE V1 encoding) is a GPU-limit case (code 19); the CPU is not let read the file.
+std::vector<case_vector> load_captured_cases(std::vector<std::string> const& roots);
+
 /// Encoding names for reports (EncKind order).
 inline char const* encoding_name(size_t kind)
 {
