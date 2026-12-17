@@ -32,20 +32,25 @@
 //          device memory resource.
 // Output : the table (one column per projected column, in projection order).
 
+#include "op/scan/espresso/gpu_unpack/gpu_unpack.hpp"
+
 #include <slice_host_runtime.hpp>
 
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
+#include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda/stream_ref>
+#include <cuda_runtime_api.h>
 
 #include <cstddef>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <vector>
 
 namespace sirius::op::scan::espresso_scan {
 
@@ -110,11 +115,83 @@ class pinned_staging_pool {
   std::size_t _idle_bytes = 0;
 };
 
-/// Whether results_to_table can turn Espresso storage @p hw_type into cuDF type @p type.
+/// Whether Espresso storage @p hw_type can convert into cuDF type @p type (both host test helper and GPU unpack).
 [[nodiscard]] bool can_convert(slice_rt::HwPhysicalType hw_type, cudf::data_type type);
 
+/// Map Espresso storage @p hw_type and cuDF type @p type to the GPU unpacker's conversion kind.
+[[nodiscard]] gpu_unpack::output_kind gpu_output_kind(slice_rt::HwPhysicalType hw_type, cudf::data_type type);
+
+/// GPU kernel durations (milliseconds) measured by CUDA events inside one micro-batch unpack.
+struct gpu_batch_timing {
+  float decode_ms  = 0.0f;  // fixed-width values, null masks, and string offsets
+  float strings_ms = 0.0f;  // string character copy/decompression pass (0 when no string columns)
+};
+
+/// Build an empty cuDF table of @p types on @p stream without any host staging.
+[[nodiscard]] std::unique_ptr<cudf::table> make_empty_gpu_table(std::span<cudf::data_type const> types,
+                                                                ::cuda::stream_ref stream,
+                                                                rmm::device_async_resource_ref mr);
+
 /**
- * @brief Build one cuDF table from the Espresso results of one split.
+ * @brief Unpack one micro-batch of GPU-landed row groups directly into a cuDF table on @p unpack_stream.
+ *
+ * Every card chunk stays in GPU memory (zero host DRAM payload landing, zero CPU unpacking). Multiple row groups
+ * write directly into one target table using advancing `row_base` offsets and chained string offsets
+ * (`continue_offsets = 1`), avoiding per-row-group `cudf::concatenate`. Synchronizes @p unpack_stream before
+ * returning so the caller may immediately release every `GpuRowGroupResult::keepalive` back to the cards.
+ */
+[[nodiscard]] std::unique_ptr<cudf::table> gpu_row_groups_to_table(
+  std::span<std::shared_ptr<slice_rt::GpuRowGroupResult> const> row_groups,
+  std::span<cudf::data_type const> types,
+  cudaStream_t unpack_stream,
+  rmm::device_async_resource_ref mr,
+  rmm::device_buffer& workspace,
+  gpu_batch_timing* timing = nullptr);
+
+/// Concatenate micro-batch tables column by column on @p stream; moves @p tables[0] with zero copy when size == 1.
+[[nodiscard]] std::unique_ptr<cudf::table> concatenate_tables(std::vector<std::unique_ptr<cudf::table>>& tables,
+                                                              std::span<cudf::data_type const> types,
+                                                              ::cuda::stream_ref stream,
+                                                              rmm::device_async_resource_ref mr,
+                                                              float* concat_ms = nullptr);
+
+/**
+ * @brief Cohesive owner of the dedicated non-blocking `unpack_stream` and reusable GPU workspace (SRP).
+ *
+ * Isolates all CUDA stream lifecycle, workspace reuse, micro-batch `gpu_unpack::unpacker` execution,
+ * and `unpack_stream` -> `task_stream` event handoff away from `GpuSplitDecoder`.
+ */
+class GpuMicrobatchUnpacker {
+ public:
+  explicit GpuMicrobatchUnpacker(rmm::device_async_resource_ref mr);
+  GpuMicrobatchUnpacker(GpuMicrobatchUnpacker const&)            = delete;
+  GpuMicrobatchUnpacker& operator=(GpuMicrobatchUnpacker const&) = delete;
+  ~GpuMicrobatchUnpacker();
+
+  /// Dedicated non-blocking CUDA stream executing `gpu_unpack` kernels concurrently with Sirius operators.
+  [[nodiscard]] cudaStream_t unpack_stream() const noexcept { return _unpack_stream; }
+
+  /// Unpack one coalesced micro-batch of GPU-landed row groups directly in VRAM and sync `_unpack_stream`.
+  [[nodiscard]] std::unique_ptr<cudf::table> unpack_batch(
+    std::span<std::shared_ptr<slice_rt::GpuRowGroupResult> const> row_groups,
+    std::span<cudf::data_type const> types,
+    rmm::device_async_resource_ref mr,
+    gpu_batch_timing* timing = nullptr);
+
+  /// Synchronize @p task_stream with `_unpack_stream` via a CUDA event and join micro-batch tables.
+  [[nodiscard]] std::unique_ptr<cudf::table> handoff_and_join(std::vector<std::unique_ptr<cudf::table>>& tables,
+                                                              std::span<cudf::data_type const> types,
+                                                              ::cuda::stream_ref task_stream,
+                                                              rmm::device_async_resource_ref mr,
+                                                              float* concat_ms = nullptr) const;
+
+ private:
+  cudaStream_t _unpack_stream = nullptr;
+  rmm::device_buffer _workspace;
+};
+
+/**
+ * @brief Build one cuDF table from host-decoded RowGroupScanResults (retained for card-free unit tests only).
  *
  * Column j of the table is column j of every result, in the order of @p results; @p types[j] is
  * its cuDF type. Every result must hold one UnpackedColumn per type with @c surviving_rows rows,

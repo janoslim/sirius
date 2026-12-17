@@ -72,7 +72,8 @@ SmartSSD 카드(FPGA)가 걸러 내고 디코드한 출력(Espresso 슬라이스
   - 디렉터리 `flags`가 0이 아닌 행 그룹(호스트가 미룬 문자열 조건, 조인 키 패스가 이미 푼 열): 생성자가 거절한다.
   - 사전 코드 보존(preserve_string_dict, preserve_numeric_dict)은 없다. Sirius는 두 값 모두 false로 세션을 연다.
   - 엄격 검사 모드(`ESPRESSO_SLICE_STRICT_VERIFY=1`의 청크 전체 검사)는 하지 않는다. 운영 기본값은 꺼짐이다.
-- 성능은 아직 재지 않았다. 알려진 느린 부분: 원본 페이지·Snappy 문자열·사전 Snappy는 워프 하나가 태그를 차례로 읽는다; 원본 문자열 페이지는 길이 패스와 글자 패스에서 두 번 푼다; 원본 PLAIN 사전 해석은 레인 하나가 항목을 차례로 걷는다; null 마스크는 원자 연산으로 쓴다.
+- 성능 최적화 반영: 원본 우회(`ENC_RAW_BYPASS`) 문자열 페이지는 1차 패스(`raw_pages_kernel(1)`)에서 비사전(`PLAIN`/`DELTA_LENGTH_BYTE_ARRAY`) 페이지의 생존 글자를 작업 공간 캐시(`raw_page_cache`)에 연속 압축하고 사전 Snappy 페이지의 압축 해제 본문을 보관해, 2차 패스(`raw_pages_kernel(2)`)에서 Snappy 재해제와 순차 길이 재탐색 없이 256스레드 32비트 정렬 블록 복사로 끝낸다. `ENC_STR_STREAM` 블록 복사와 행별 문자열 복사도 32비트 정렬 복사 헬퍼(`copy_bytes_block`, `copy_bytes_unaligned`)를 사용한다.
+- 알려진 남은 직렬 부분: Snappy 스트림·사전 Snappy 태그는 워프 하나가 차례로 읽는다; 원본 PLAIN 사전 해석은 레인 하나가 항목을 차례로 걷는다; null 마스크는 워프 단위 병합(`__match_any_sync`/`__reduce_or_sync`) 뒤 원자 연산으로 쓴다.
 
 ## 시험 (카드 없음, GPU 사용)
 

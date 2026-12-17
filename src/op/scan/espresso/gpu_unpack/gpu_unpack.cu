@@ -690,7 +690,7 @@ __global__ void __launch_bounds__(k_block_threads) string_pages_kernel(kernel_co
         if (threadIdx.x == 0) { report_error(ctx, error_code::chars_capacity, pc.column, pc.segment, pc.local_page, start); }
         return;
       }
-      for (uint32_t i = threadIdx.x; i < e.vec_bytes; i += k_block_threads) { col.out.chars[start + i] = pc.vec[i]; }
+      copy_bytes_block(col.out.chars + start, pc.vec, e.vec_bytes);
       return;
     }
     if (e.enc_kind == vs::ENC_SNAPPY_STR) {
@@ -754,7 +754,7 @@ __global__ void __launch_bounds__(k_block_threads) string_pages_kernel(kernel_co
       if (start + length > col.out.chars_capacity) {
         atomicOr(&flags, 8u);
       } else {
-        for (uint32_t i = 0; i < length; ++i) { col.out.chars[start + i] = from[i]; }
+        copy_bytes_unaligned(col.out.chars + start, from, length);
       }
     }
     dense_base += tile_valid;
@@ -828,6 +828,11 @@ __global__ void __launch_bounds__(k_block_threads) raw_pages_kernel(kernel_conte
   __shared__ uint32_t null_rows;
   __shared__ uint32_t flags;  // bit 0 code out of range, bit 1 NULL without mask, bit 2 string past the page, bit 3 chars capacity, bit 4 length too large
   __shared__ uint32_t last_kept;
+  __shared__ raw_page_cache cached;
+  __shared__ uint64_t cache_offset;
+  __shared__ uint32_t cache_compacted;
+  __shared__ uint32_t cache_overflow;
+  __shared__ uint32_t cache_body_ok;
 
   uint8_t* staging            = dynamic_shared;
   uint32_t* validity_words    = reinterpret_cast<uint32_t*>(dynamic_shared + ctx.staging_bytes);
@@ -839,11 +844,17 @@ __global__ void __launch_bounds__(k_block_threads) raw_pages_kernel(kernel_conte
 
   if (threadIdx.x == 0) {
     load_page(ctx, blockIdx.x, &pc);
-    rs.code   = 0;
-    rs.detail = 0u;
-    null_rows = 0u;
-    flags     = 0u;
-    last_kept = 0u;
+    rs.code         = 0;
+    rs.detail       = 0u;
+    null_rows       = 0u;
+    flags           = 0u;
+    last_kept       = 0u;
+    cached          = raw_page_cache{0u, 0u, raw_cache_none};
+    cache_offset    = 0u;
+    cache_compacted = 0u;
+    cache_overflow  = 0u;
+    cache_body_ok   = 0u;
+    if (!pc.skip && pass == 2u) { cached = ctx.raw_caches[blockIdx.x]; }
   }
   __syncthreads();
   if (pc.skip) { return; }
@@ -853,6 +864,22 @@ __global__ void __launch_bounds__(k_block_threads) raw_pages_kernel(kernel_conte
   PageDirectoryEntry const& e = pc.entry;
   bool const string_pass      = pass != 0u;
   if (e.enc_kind != vs::ENC_RAW_BYPASS || e.surviving_rows == 0u || (col.is_string != 0) != string_pass) { return; }
+
+  // Fast path (pass 2): non-dictionary raw-bypass string pages compacted their surviving characters in pass 1,
+  // avoiding a second Snappy decompression, RLE level decode, and serial length scan.
+  if (pass == 2u && cached.mode == raw_cache_compacted_chars) {
+    if (cached.size > 0u) {
+      uint64_t const start = static_cast<uint64_t>(col.out.offsets[pc.out_row0]);
+      if (start + cached.size > col.out.chars_capacity) {
+        if (threadIdx.x == 0) {
+          report_error(ctx, error_code::chars_capacity, pc.column, pc.segment, pc.local_page, 0u);
+        }
+        return;
+      }
+      copy_bytes_block(col.out.chars + start, ctx.raw_cache + cached.offset, cached.size);
+    }
+    return;
+  }
   uint32_t const page_rows = e.page_rows;
   uint8_t const type       = col.hw_type;
   auto set_error           = [&](error_code c, uint64_t d) {
@@ -874,17 +901,22 @@ __global__ void __launch_bounds__(k_block_threads) raw_pages_kernel(kernel_conte
     rs.all_survive = ((e.flags & vs::FLAG_ALL_SURVIVE) != 0u && e.surviving_rows == page_rows) ? 1u : 0u;
   }
   __syncthreads();
-  if (rs.code == 0 && !rs.all_survive) {
+  if (rs.code == 0 && !rs.all_survive && (pass != 2u || cached.mode == raw_cache_none)) {
     // Unless every row survives, the bitmap picks the rows written, so it must keep exactly surviving_rows of them.
     uint32_t const kept = block_count_bits(pc.bitmap, pc.bitmap_bytes, e.first_row, page_rows, scan_scratch);
     if (threadIdx.x == 0 && kept != e.surviving_rows) { set_error(error_code::raw_page_survivors, 2u); }
   }
   __syncthreads();
 
-  // Step 2: the page body, Snappy-decompressed into the shared staging when the chunk codec is SNAPPY (a DATA_PAGE
-  // V1 compresses its levels and values together).
+  // Step 2: the page body, reused from the pass-1 workspace cache when available, or Snappy-decompressed into
+  // shared staging when the chunk codec is SNAPPY (a DATA_PAGE V1 compresses its levels and values together).
   if (rs.code == 0) {
-    if (ds.desc.codec == k_codec_snappy) {
+    if (pass == 2u && cached.mode == raw_cache_decompressed_body) {
+      if (threadIdx.x == 0) {
+        rs.body      = ctx.raw_cache + cached.offset;
+        rs.body_size = cached.size;
+      }
+    } else if (ds.desc.codec == k_codec_snappy) {
       if (threadIdx.x < 32u) {
         uint32_t length = 0u;
         int32_t const status = warp_snappy_decompress(pc.vec, e.vec_bytes, staging, ctx.staging_bytes, &length);
@@ -1059,6 +1091,23 @@ __global__ void __launch_bounds__(k_block_threads) raw_pages_kernel(kernel_conte
     __syncthreads();
   }
 
+  // Step 5b (pass 1): reserve a workspace cache slice for non-dictionary raw-bypass string pages (PLAIN/DLBA) so
+  // pass 2 copies contiguous surviving characters in one block burst instead of repeating decompression and parsing.
+  if (pass == 1u && !rs.dictionary && rs.producer != produce_nothing && rs.values_size > 0u &&
+      ctx.raw_cache_capacity > 0u) {
+    if (threadIdx.x == 0) {
+      uint64_t const reserve = (rs.values_size + 15ull) & ~15ull;
+      if (reserve <= ctx.raw_cache_capacity) {
+        unsigned long long const at = atomicAdd(ctx.raw_cache_used, reserve);
+        if (at + reserve <= ctx.raw_cache_capacity) {
+          cache_offset    = static_cast<uint64_t>(at);
+          cache_compacted = 1u;
+        }
+      }
+    }
+    __syncthreads();
+  }
+
   // Step 6: rows in tiles. Each tile asks the producer for the dense values of its valid rows (all of them, so every
   // value the host decodes is decoded and checked here too), then writes its surviving rows.
   uint64_t const out_row0 = pc.out_row0;
@@ -1205,13 +1254,24 @@ __global__ void __launch_bounds__(k_block_threads) raw_pages_kernel(kernel_conte
           if (length > 0x7FFFFFFFull) { atomicOr(&flags, 16u); }
           col.out.offsets[out_row + 1u] = static_cast<int32_t>(length);
         }
-        page_chars += block_sum<unsigned long long>(in && keep ? length : 0u, wide_scratch);
+        unsigned long long tile_chars = 0u;
+        unsigned long long const before_chars =
+          block_exclusive_scan<unsigned long long>(in && keep ? length : 0u, &tile_chars, wide_scratch);
+        if (cache_compacted && from != nullptr && length > 0u) {
+          uint64_t const local_dst = page_chars + before_chars;
+          if (local_dst + length <= rs.values_size) {
+            copy_bytes_unaligned(ctx.raw_cache + cache_offset + local_dst, from, length);
+          } else {
+            atomicOr(&cache_overflow, 1u);
+          }
+        }
+        page_chars += tile_chars;
       } else if (from != nullptr && length > 0u) {
         uint64_t const start = static_cast<uint64_t>(col.out.offsets[out_row]);
         if (start + length > col.out.chars_capacity) {
           atomicOr(&flags, 8u);
         } else {
-          for (uint64_t i = 0; i < length; ++i) { col.out.chars[start + i] = from[i]; }
+          copy_bytes_unaligned(col.out.chars + start, from, length);
         }
       }
     }
@@ -1228,6 +1288,41 @@ __global__ void __launch_bounds__(k_block_threads) raw_pages_kernel(kernel_conte
     __syncthreads();
   }
   __syncthreads();
+  // Publish the pass-1 cache entry so pass 2 avoids repeating Snappy decompression or serial string parsing.
+  if (pass == 1u) {
+    bool const dlba_bad = (rs.producer == produce_dlba && rs.length_carry > rs.values_size - rs.lengths_bytes);
+    bool const page_ok  = (rs.code == 0 && flags == 0u && !dlba_bad);
+    if (page_ok) {
+      if (page_chars == 0u) {
+        if (threadIdx.x == 0) { ctx.raw_caches[blockIdx.x] = raw_page_cache{0u, 0u, raw_cache_compacted_chars}; }
+      } else if (cache_compacted && cache_overflow == 0u && page_chars <= rs.values_size) {
+        if (threadIdx.x == 0) {
+          ctx.raw_caches[blockIdx.x] =
+            raw_page_cache{cache_offset, static_cast<uint32_t>(page_chars), raw_cache_compacted_chars};
+        }
+      } else if (rs.dictionary && ds.desc.codec == k_codec_snappy && rs.body_size > 0u && ctx.raw_cache_capacity > 0u) {
+        if (threadIdx.x == 0) {
+          uint64_t const reserve = (rs.body_size + 15ull) & ~15ull;
+          if (reserve <= ctx.raw_cache_capacity) {
+            unsigned long long const at = atomicAdd(ctx.raw_cache_used, reserve);
+            if (at + reserve <= ctx.raw_cache_capacity) {
+              cache_offset  = static_cast<uint64_t>(at);
+              cache_body_ok = 1u;
+            }
+          }
+        }
+        __syncthreads();
+        if (cache_body_ok) {
+          copy_bytes_block(ctx.raw_cache + cache_offset, staging, rs.body_size);
+          __syncthreads();
+          if (threadIdx.x == 0) {
+            ctx.raw_caches[blockIdx.x] =
+              raw_page_cache{cache_offset, static_cast<uint32_t>(rs.body_size), raw_cache_decompressed_body};
+          }
+        }
+      }
+    }
+  }
   if (threadIdx.x != 0) { return; }
   if (rs.code != 0) {
     report_error(ctx, static_cast<error_code>(rs.code), pc.column, pc.segment, pc.local_page, rs.detail);
@@ -1406,15 +1501,20 @@ constexpr std::size_t k_region_alignment = 256;
 
 std::size_t align_region(std::size_t bytes) { return (bytes + k_region_alignment - 1) / k_region_alignment * k_region_alignment; }
 
+/// Cap on the per-row-group device cache bridging raw_pages_kernel(1) and raw_pages_kernel(2).
+constexpr std::size_t k_max_raw_cache_bytes = std::size_t{32} << 20;
+
 /// Where each region of the workspace lies (shared by `workspace_bytes` and the constructor).
 struct workspace_layout {
-  std::size_t results, segments, columns, segment_states, column_states, pages, page_chars, page_char_bases, scratch, total;
+  std::size_t results, segments, columns, segment_states, column_states, pages, page_chars, page_char_bases;
+  std::size_t raw_caches, raw_cache_used, raw_cache, raw_cache_capacity;
+  std::size_t scratch, total;
   std::vector<std::size_t> scratch_offsets;  // per segment
   std::vector<std::size_t> scratch_bytes;
   uint32_t page_count = 0;
 };
 
-workspace_layout plan_workspace(directory::GpuLogicalRowGroup const& rg)
+workspace_layout plan_workspace(directory::GpuLogicalRowGroup const& rg, unpack_options const& options)
 {
   workspace_layout w{};
   uint64_t pages = 0;
@@ -1435,7 +1535,29 @@ workspace_layout plan_workspace(directory::GpuLogicalRowGroup const& rg)
   w.pages           = take(pages * sizeof(detail::page_entry));
   w.page_chars      = take(pages * sizeof(unsigned long long));
   w.page_char_bases = take(pages * sizeof(unsigned long long));
-  w.scratch         = at;
+  w.raw_caches      = take(pages * sizeof(detail::raw_page_cache));
+  w.raw_cache_used  = take(sizeof(unsigned long long));
+
+  // Size the bounded raw-bypass string cache tightly from the string segments that may emit raw-bypass pages.
+  std::size_t raw_cache_need = 0;
+  std::size_t const staging  = align_region(options.raw_page_staging_bytes);
+  for (uint32_t s = 0; s < rg.segment_count; ++s) {
+    directory::GpuChunkSegment const& seg = rg.segments[s];
+    if (seg.hw_type != detail::k_type_byte_array || seg.single_v1_encoding < 0 || seg.page_count == 0u) { continue; }
+    std::size_t const vec_cap =
+      seg.dir_offset > seg.vec_offset ? static_cast<std::size_t>(seg.dir_offset - seg.vec_offset) : seg.chunk_bytes;
+    std::size_t const page_cap = static_cast<std::size_t>(seg.page_count) * staging;
+    std::size_t const seg_need =
+      seg.codec == detail::k_codec_snappy
+        ? std::min<std::size_t>(page_cap, align_region(detail::snappy_output_bound(vec_cap) +
+                                                       static_cast<std::size_t>(seg.page_count) * 64u))
+        : std::min<std::size_t>(page_cap, align_region(vec_cap + static_cast<std::size_t>(seg.page_count) * 16u));
+    raw_cache_need = std::min<std::size_t>(k_max_raw_cache_bytes, raw_cache_need + seg_need);
+  }
+  w.raw_cache_capacity = raw_cache_need;
+  w.raw_cache          = take(w.raw_cache_capacity);
+
+  w.scratch = at;
   w.scratch_offsets.resize(rg.segment_count, 0);
   w.scratch_bytes.resize(rg.segment_count, 0);
   for (uint32_t s = 0; s < rg.segment_count; ++s) {
@@ -1452,9 +1574,9 @@ workspace_layout plan_workspace(directory::GpuLogicalRowGroup const& rg)
 
 }  // namespace
 
-std::size_t unpacker::workspace_bytes(directory::GpuLogicalRowGroup const& row_group, unpack_options const&)
+std::size_t unpacker::workspace_bytes(directory::GpuLogicalRowGroup const& row_group, unpack_options const& options)
 {
-  return plan_workspace(row_group).total;
+  return plan_workspace(row_group, options).total;
 }
 
 unpacker::unpacker(directory::GpuLogicalRowGroup const& rg,
@@ -1472,15 +1594,15 @@ unpacker::unpacker(directory::GpuLogicalRowGroup const& rg,
   if (outputs.size() != rg.column_count) { invalid("one output per column required"); }
   if (rg.surviving_rows > 0xFFFFFFFFull) { invalid("more than 2^32 surviving rows"); }
   if (options.raw_page_staging_bytes % 16 != 0) { invalid("raw page staging must be a multiple of 16 bytes"); }
-  workspace_layout const w = plan_workspace(rg);
+  workspace_layout const w = plan_workspace(rg, options);
   if (workspace == nullptr || workspace_size < w.total) { invalid("workspace smaller than workspace_bytes()"); }
 
-  _segment_count = rg.segment_count;
-  _column_count  = rg.column_count;
-  _page_count    = w.page_count;
-  _surviving_rows = rg.surviving_rows;
-  _results_offset = w.results;
-  _results_size   = sizeof(detail::results_header) + rg.column_count * sizeof(detail::device_column_result);
+  _segment_count          = rg.segment_count;
+  _column_count           = rg.column_count;
+  _page_count             = w.page_count;
+  _surviving_rows         = rg.surviving_rows;
+  _results_offset         = w.results;
+  _results_size           = sizeof(detail::results_header) + rg.column_count * sizeof(detail::device_column_result);
   _segments_offset        = w.segments;
   _columns_offset         = w.columns;
   _segment_states_offset  = w.segment_states;
@@ -1488,6 +1610,10 @@ unpacker::unpacker(directory::GpuLogicalRowGroup const& rg,
   _pages_offset           = w.pages;
   _page_chars_offset      = w.page_chars;
   _page_char_bases_offset = w.page_char_bases;
+  _raw_caches_offset      = w.raw_caches;
+  _raw_cache_used_offset  = w.raw_cache_used;
+  _raw_cache_offset       = w.raw_cache;
+  _raw_cache_capacity     = w.raw_cache_capacity;
 
   // Step 2: the segment table (alignment of the structures the kernels read word-wise).
   std::vector<detail::device_segment> segments(rg.segment_count);
@@ -1576,26 +1702,34 @@ detail::kernel_context make_context(std::byte* ws,
                                     std::size_t pages,
                                     std::size_t page_chars,
                                     std::size_t page_char_bases,
+                                    std::size_t raw_caches,
+                                    std::size_t raw_cache_used,
+                                    std::size_t raw_cache,
+                                    std::size_t raw_cache_capacity,
                                     uint32_t segment_count,
                                     uint32_t column_count,
                                     uint32_t page_count,
                                     uint32_t staging)
 {
   detail::kernel_context ctx{};
-  ctx.results         = reinterpret_cast<detail::results_header*>(ws + results);
-  ctx.column_results  = reinterpret_cast<detail::device_column_result*>(ws + results + sizeof(detail::results_header));
-  ctx.segments        = reinterpret_cast<detail::device_segment const*>(ws + segments);
-  ctx.columns         = reinterpret_cast<detail::device_column const*>(ws + columns);
-  ctx.segment_states  = reinterpret_cast<detail::segment_state*>(ws + segment_states);
-  ctx.column_states   = reinterpret_cast<detail::column_state*>(ws + column_states);
-  ctx.pages           = reinterpret_cast<detail::page_entry*>(ws + pages);
-  ctx.page_chars      = reinterpret_cast<unsigned long long*>(ws + page_chars);
-  ctx.page_char_bases = reinterpret_cast<unsigned long long*>(ws + page_char_bases);
-  ctx.workspace       = reinterpret_cast<uint8_t*>(ws);
-  ctx.segment_count   = segment_count;
-  ctx.column_count    = column_count;
-  ctx.page_count      = page_count;
-  ctx.staging_bytes   = staging;
+  ctx.results            = reinterpret_cast<detail::results_header*>(ws + results);
+  ctx.column_results     = reinterpret_cast<detail::device_column_result*>(ws + results + sizeof(detail::results_header));
+  ctx.segments           = reinterpret_cast<detail::device_segment const*>(ws + segments);
+  ctx.columns            = reinterpret_cast<detail::device_column const*>(ws + columns);
+  ctx.segment_states     = reinterpret_cast<detail::segment_state*>(ws + segment_states);
+  ctx.column_states      = reinterpret_cast<detail::column_state*>(ws + column_states);
+  ctx.pages              = reinterpret_cast<detail::page_entry*>(ws + pages);
+  ctx.page_chars         = reinterpret_cast<unsigned long long*>(ws + page_chars);
+  ctx.page_char_bases    = reinterpret_cast<unsigned long long*>(ws + page_char_bases);
+  ctx.raw_caches         = reinterpret_cast<detail::raw_page_cache*>(ws + raw_caches);
+  ctx.raw_cache_used     = reinterpret_cast<unsigned long long*>(ws + raw_cache_used);
+  ctx.raw_cache          = reinterpret_cast<uint8_t*>(ws + raw_cache);
+  ctx.raw_cache_capacity = raw_cache_capacity;
+  ctx.workspace          = reinterpret_cast<uint8_t*>(ws);
+  ctx.segment_count      = segment_count;
+  ctx.column_count       = column_count;
+  ctx.page_count         = page_count;
+  ctx.staging_bytes      = staging;
   return ctx;
 }
 
@@ -1604,7 +1738,7 @@ detail::kernel_context make_context(std::byte* ws,
 void unpacker::enqueue_decode(cudaStream_t stream)
 {
   using namespace detail;
-  // Step 1: clear the result block, the states and the page character counts; mark every page unplanned.
+  // Step 1: clear the result block, the states, the page character counts and the raw-page cache; mark pages unplanned.
   auto clear = [&](std::size_t offset, std::size_t bytes, int value) {
     if (bytes == 0) { return; }
     cudaError_t const status = cudaMemsetAsync(_workspace + offset, value, bytes, stream);
@@ -1615,12 +1749,15 @@ void unpacker::enqueue_decode(cudaStream_t stream)
   clear(_column_states_offset, _column_count * sizeof(column_state), 0);
   clear(_pages_offset, static_cast<std::size_t>(_page_count) * sizeof(page_entry), 0xFF);
   clear(_page_chars_offset, static_cast<std::size_t>(_page_count) * sizeof(unsigned long long), 0);
+  clear(_raw_caches_offset, static_cast<std::size_t>(_page_count) * sizeof(raw_page_cache), 0);
+  clear(_raw_cache_used_offset, sizeof(unsigned long long), 0);
   upload_tables(stream);
 
   kernel_context const ctx = make_context(_workspace, _results_offset, _segments_offset, _columns_offset,
                                           _segment_states_offset, _column_states_offset, _pages_offset,
-                                          _page_chars_offset, _page_char_bases_offset, _segment_count, _column_count,
-                                          _page_count, _options.raw_page_staging_bytes);
+                                          _page_chars_offset, _page_char_bases_offset, _raw_caches_offset,
+                                          _raw_cache_used_offset, _raw_cache_offset, _raw_cache_capacity,
+                                          _segment_count, _column_count, _page_count, _options.raw_page_staging_bytes);
   std::size_t const raw_shared = raw_kernel_shared_bytes(_options.raw_page_staging_bytes);
   cudaError_t const attribute =
     cudaFuncSetAttribute(raw_pages_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(raw_shared));
@@ -1684,8 +1821,9 @@ void unpacker::enqueue_string_characters(std::span<column_output const> outputs,
                                 reinterpret_cast<device_column*>(_workspace + _columns_offset), stream);
   kernel_context const ctx = make_context(_workspace, _results_offset, _segments_offset, _columns_offset,
                                           _segment_states_offset, _column_states_offset, _pages_offset,
-                                          _page_chars_offset, _page_char_bases_offset, _segment_count, _column_count,
-                                          _page_count, _options.raw_page_staging_bytes);
+                                          _page_chars_offset, _page_char_bases_offset, _raw_caches_offset,
+                                          _raw_cache_used_offset, _raw_cache_offset, _raw_cache_capacity,
+                                          _segment_count, _column_count, _page_count, _options.raw_page_staging_bytes);
   std::size_t const raw_shared = raw_kernel_shared_bytes(_options.raw_page_staging_bytes);
   string_pages_kernel<<<_page_count, k_block_threads, 0, stream>>>(ctx, 1u);
   check_launch("string characters");

@@ -32,7 +32,12 @@
 // Run: sirius_unittest "[espresso]" (needs one GPU).
 
 #include "helper/type_conversions.hpp"
+#include "op/scan/espresso/espresso_admission.hpp"
 #include "op/scan/espresso/espresso_columns.hpp"
+#include "op/scan/espresso/espresso_decoder.hpp"
+#include "op/scan/espresso/espresso_gpu_receive.hpp"
+#include "op/scan/espresso/espresso_interfaces.hpp"
+#include "op/scan/espresso/espresso_prefetcher.hpp"
 #include "op/scan/espresso/espresso_scan.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "op/scan/parquet_scan_core.hpp"
@@ -40,8 +45,12 @@
 #include "sirius_context.hpp"
 #include "util/env_guard.hpp"
 
+#include <dual_ring_program.hpp>
+#include <slice_contract.hpp>
 #include <slice_host_runtime.hpp>
 #include <table_filter_lowering.hpp>
+
+#include <cuda/stream_ref>
 
 #include <cudf/io/parquet.hpp>
 #include <cudf/null_mask.hpp>
@@ -50,6 +59,7 @@
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
+#include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
 #include <catch.hpp>
@@ -62,6 +72,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -574,4 +585,599 @@ TEST_CASE("Espresso switch refuses a value it does not know", "[espresso][scan]"
 {
   sirius::util::env_guard guard("SIRIUS_ESPRESSO", std::string("maybe"));
   CHECK_THROWS(es::enabled());
+}
+
+TEST_CASE("Espresso pure-GPU micro-batch unpacker decodes multi-RG GPU chunks into cuDF tables",
+          "[espresso][gpu_unpack][scan]")
+{
+  using namespace ::verilator_slice;
+  rmm::cuda_stream stream;
+  auto mr = rmm::mr::get_current_device_resource_ref();
+
+  // Helper: pack one 64-byte-aligned ENC_FIXED_PLAIN INT64 chunk (scalar lane layout) in host memory.
+  auto pack_i64_chunk = [](std::vector<int64_t> const& vals) {
+    uint32_t const n        = static_cast<uint32_t>(vals.size());
+    uint32_t const vec_b    = n * 8u;
+    uint32_t const vec_sec  = align_up_64(vec_b);
+    uint32_t const dir_off  = vec_sec;
+    uint32_t const total_b  = dir_off + 128u;
+    std::vector<uint8_t> buf(total_b, 0u);
+    std::memcpy(buf.data(), vals.data(), vec_b);
+
+    PageDirectoryEntry pde{};
+    pde.magic              = PAGE_DIR_MAGIC;
+    pde.enc_kind           = ENC_FIXED_PLAIN;
+    pde.vector_width_mode  = VEC_SCALAR;
+    pde.bit_width          = 64u;
+    pde.page_idx           = 0u;
+    pde.first_row          = 0u;
+    pde.page_rows          = n;
+    pde.surviving_rows     = n;
+    pde.non_null_survivors = n;
+    pde.stored_page_bytes  = vec_b;
+    pde.vec_offset         = 0u;
+    pde.vec_bytes          = vec_b;
+    std::memcpy(buf.data() + dir_off, &pde, sizeof(pde));
+
+    ChunkFooter ftr{};
+    ftr.magic                 = CHUNK_FOOTER_MAGIC;
+    ftr.page_count            = 1u;
+    ftr.total_rows            = n;
+    ftr.surviving_rows        = n;
+    ftr.vec_section_bytes     = vec_sec;
+    ftr.dir_offset            = dir_off;
+    ftr.stored_chunk_bytes    = vec_b;
+    ftr.emitted_payload_bytes = vec_b;
+    ftr.error_code            = SLICE_ERR_OK;
+    ftr.vec_offset            = 0u;
+    ftr.aux_offset            = vec_sec;
+    std::memcpy(buf.data() + dir_off + 64u, &ftr, sizeof(ftr));
+    return std::tuple{std::move(buf), vec_sec, dir_off};
+  };
+
+  // Helper: pack one 64-byte-aligned ENC_STR_STREAM chunk (unpacked 32-bit lengths in aux).
+  auto pack_str_chunk = [](std::vector<std::string> const& strs) {
+    uint32_t const n = static_cast<uint32_t>(strs.size());
+    std::vector<uint8_t> chars;
+    std::vector<uint32_t> lens;
+    lens.reserve(n);
+    for (auto const& s : strs) {
+      lens.push_back(static_cast<uint32_t>(s.size()));
+      chars.insert(chars.end(), s.begin(), s.end());
+    }
+    uint32_t const vec_b   = static_cast<uint32_t>(chars.size());
+    uint32_t const aux_b   = n * 4u;
+    uint32_t const vec_sec = align_up_64(vec_b);
+    uint32_t const aux_sec = align_up_64(aux_b);
+    uint32_t const aux_off = vec_sec;
+    uint32_t const dir_off = vec_sec + aux_sec;
+    uint32_t const total_b = dir_off + 128u;
+    std::vector<uint8_t> buf(total_b, 0u);
+    if (vec_b > 0) std::memcpy(buf.data(), chars.data(), vec_b);
+    if (aux_b > 0) std::memcpy(buf.data() + aux_off, lens.data(), aux_b);
+
+    PageDirectoryEntry pde{};
+    pde.magic              = PAGE_DIR_MAGIC;
+    pde.enc_kind           = ENC_STR_STREAM;
+    pde.vector_width_mode  = VEC_SCALAR;
+    pde.page_idx           = 0u;
+    pde.first_row          = 0u;
+    pde.page_rows          = n;
+    pde.surviving_rows     = n;
+    pde.non_null_survivors = n;
+    pde.stored_page_bytes  = vec_b + aux_b;
+    pde.vec_offset         = 0u;
+    pde.vec_bytes          = vec_b;
+    pde.aux_offset         = 0u;
+    pde.aux_bytes          = aux_b;
+    std::memcpy(buf.data() + dir_off, &pde, sizeof(pde));
+
+    ChunkFooter ftr{};
+    ftr.magic                 = CHUNK_FOOTER_MAGIC;
+    ftr.page_count            = 1u;
+    ftr.total_rows            = n;
+    ftr.surviving_rows        = n;
+    ftr.vec_section_bytes     = vec_sec;
+    ftr.aux_section_bytes     = aux_sec;
+    ftr.dir_offset            = dir_off;
+    ftr.stored_chunk_bytes    = vec_b + aux_b;
+    ftr.emitted_payload_bytes = vec_b + aux_b;
+    ftr.error_code            = SLICE_ERR_OK;
+    ftr.vec_offset            = 0u;
+    ftr.aux_offset            = aux_off;
+    std::memcpy(buf.data() + dir_off + 64u, &ftr, sizeof(ftr));
+    return std::tuple{std::move(buf), aux_off, dir_off};
+  };
+
+  auto make_rg = [&](uint32_t rg_idx, std::vector<int64_t> const& ints, std::vector<std::string> const& strs) {
+    auto [c0_bytes, c0_aux, c0_dir] = pack_i64_chunk(ints);
+    auto [c1_bytes, c1_aux, c1_dir] = pack_str_chunk(strs);
+    std::size_t const off1          = align_up_64(static_cast<uint32_t>(c0_bytes.size()));
+    std::vector<uint8_t> combined(off1 + c1_bytes.size(), 0u);
+    std::memcpy(combined.data(), c0_bytes.data(), c0_bytes.size());
+    std::memcpy(combined.data() + off1, c1_bytes.data(), c1_bytes.size());
+
+    ::cuda::stream_ref const sref{stream.value()};
+    auto dev_buf = std::make_shared<rmm::device_buffer>(combined.data(), combined.size(), sref, mr);
+    stream.synchronize();
+    auto const dev_addr = reinterpret_cast<uint64_t>(dev_buf->data());
+
+    auto rg         = std::make_shared<slice_rt::GpuRowGroupResult>();
+    rg->file_path   = "/mnt/dpu-olap/lake8/d0/synth.parquet";
+    rg->card_index  = rg_idx % 8u;
+    rg->keepalive   = dev_buf;
+    rg->columns     = {
+      {0u, static_cast<uint8_t>(slice_rt::HwPhysicalType::INT64), {0, 0, 0}, 0u, 1u},
+      {1u, static_cast<uint8_t>(slice_rt::HwPhysicalType::BYTE_ARRAY), {0, 0, 0}, 1u, 1u},
+    };
+    slice_rt::gpu_unpack::GpuChunkSegment s0{};
+    s0.extent_address     = dev_addr;
+    s0.chunk_offset       = 0u;
+    s0.chunk_bytes        = c0_bytes.size();
+    s0.vec_offset         = 0u;
+    s0.aux_offset         = c0_aux;
+    s0.dir_offset         = c0_dir;
+    s0.page_count         = 1u;
+    s0.leaf_idx           = 0u;
+    s0.single_v1_encoding = -1;
+    s0.codec              = slice_rt::PARQUET_CODEC_UNCOMPRESSED;
+    s0.hw_type            = static_cast<uint8_t>(slice_rt::HwPhysicalType::INT64);
+
+    slice_rt::gpu_unpack::GpuChunkSegment s1{};
+    s1.extent_address     = dev_addr;
+    s1.chunk_offset       = off1;
+    s1.chunk_bytes        = c1_bytes.size();
+    s1.vec_offset         = 0u;
+    s1.aux_offset         = c1_aux;
+    s1.dir_offset         = c1_dir;
+    s1.page_count         = 1u;
+    s1.leaf_idx           = 1u;
+    s1.single_v1_encoding = -1;
+    s1.codec              = slice_rt::PARQUET_CODEC_UNCOMPRESSED;
+    s1.hw_type            = static_cast<uint8_t>(slice_rt::HwPhysicalType::BYTE_ARRAY);
+
+    rg->segments                 = {s0, s1};
+    rg->directory.version        = slice_rt::gpu_unpack::GPU_UNPACK_DIRECTORY_VERSION;
+    rg->directory.flags          = 0u;
+    rg->directory.rg_idx         = rg_idx;
+    rg->directory.total_rows     = static_cast<uint32_t>(ints.size());
+    rg->directory.surviving_rows = ints.size();
+    rg->directory.column_count   = 2u;
+    rg->directory.segment_count  = 2u;
+    rg->directory.columns        = rg->columns.data();
+    rg->directory.segments       = rg->segments.data();
+    return rg;
+  };
+
+  std::vector<cudf::data_type> const types = {
+    cudf::data_type{cudf::type_id::INT64},
+    cudf::data_type{cudf::type_id::STRING},
+  };
+
+  ::cuda::stream_ref const sref{stream.value()};
+
+  // Check 1: empty table without host staging.
+  auto empty = es::make_empty_gpu_table(types, sref, mr);
+  CHECK(empty->num_rows() == 0);
+  CHECK(empty->num_columns() == 2);
+
+  // Check 2: 2 row groups unpacked in one micro-batch directly on GPU (chained continue_offsets).
+  auto rg0 = make_rg(0u, {10, 20, 30}, {"alpha", "", "gamma"});
+  auto rg1 = make_rg(1u, {40, 50}, {"delta", "espresso"});
+  rmm::device_buffer workspace(0, sref, mr);
+  es::gpu_batch_timing timing{};
+  std::vector<std::shared_ptr<slice_rt::GpuRowGroupResult>> batch{rg0, rg1};
+  auto table = es::gpu_row_groups_to_table(batch, types, stream.value(), mr, workspace, &timing);
+  REQUIRE(table->num_rows() == 5);
+  CHECK(timing.decode_ms >= 0.0f);
+  CHECK(timing.strings_ms >= 0.0f);
+
+  std::vector<int64_t> got_i64(5);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+    got_i64.data(), table->get_column(0).view().data<int64_t>(), 5 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream.value()));
+  cudf::strings_column_view str_view(table->get_column(1).view());
+  std::vector<int32_t> got_off(6);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+    got_off.data(), str_view.offsets().data<int32_t>(), 6 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream.value()));
+  stream.synchronize();
+  CHECK(got_i64 == std::vector<int64_t>{10, 20, 30, 40, 50});
+  REQUIRE(got_off == std::vector<int32_t>{0, 5, 5, 10, 15, 23});
+  std::string got_chars(static_cast<std::size_t>(got_off.back()), '\0');
+  CUDF_CUDA_TRY(
+    cudaMemcpyAsync(got_chars.data(), str_view.chars_begin(sref), got_chars.size(), cudaMemcpyDeviceToHost, stream.value()));
+  stream.synchronize();
+  CHECK(got_chars == "alphagammadeltaespresso");
+
+  // Check 3: single-batch concatenate_tables returns zero-copy without invoking cudf::concatenate.
+  std::vector<std::unique_ptr<cudf::table>> one_table;
+  auto const* orig_ptr = table.get();
+  one_table.push_back(std::move(table));
+  float concat_ms = -1.0f;
+  auto joined     = es::concatenate_tables(one_table, types, sref, mr, &concat_ms);
+  CHECK(joined.get() == orig_ptr);
+  CHECK(concat_ms == 0.0f);
+
+  // Check 4: host-deferred flags are explicitly refused (zero CPU unpack fallback).
+  rg0->directory.flags = slice_rt::gpu_unpack::GPU_RG_HOST_DEFERRED_STRING_PREDICATES;
+  CHECK_THROWS_AS(es::gpu_row_groups_to_table(batch, types, stream.value(), mr, workspace, nullptr), std::runtime_error);
+}
+
+namespace {
+
+/// Card-free test registrar capturing registered BAR1 receive arenas (DIP / LSP).
+class FakeGpuReceiveRegistrar final : public es::IGpuReceiveRegistrar {
+ public:
+  void register_gpu_receive_buffer(std::uint32_t card_index,
+                                   slice_rt::GpuReceiveBufferSpec const& buffer) override
+  {
+    calls.emplace_back(card_index, buffer);
+  }
+  std::vector<std::pair<std::uint32_t, slice_rt::GpuReceiveBufferSpec>> calls;
+};
+
+/// Card-free cursor yielding a scripted sequence of `GpuScanWork` items.
+class FakeGpuRowGroupCursor final : public es::IGpuRowGroupCursor {
+ public:
+  explicit FakeGpuRowGroupCursor(std::deque<slice_rt::GpuScanWork> items) : _items(std::move(items)) {}
+
+  slice_rt::GpuScanWork next_gpu_row_group() override
+  {
+    ++next_calls;
+    if (_items.empty()) { return {}; }
+    auto item = std::move(_items.front());
+    _items.pop_front();
+    return item;
+  }
+
+  std::optional<slice_rt::GpuScanWork> try_next_gpu_row_group() override
+  {
+    ++try_next_calls;
+    if (_items.empty()) { return std::nullopt; }
+    auto item = std::move(_items.front());
+    _items.pop_front();
+    return item;
+  }
+
+  void cancel() override { ++cancel_calls; }
+  slice_rt::RowGroupScanStats aggregated_stats() const override { return {}; }
+  slice_rt::ScanAheadStats scan_ahead_stats() const override { return {}; }
+
+  std::size_t next_calls     = 0;
+  std::size_t try_next_calls = 0;
+  std::size_t cancel_calls   = 0;
+
+ private:
+  std::deque<slice_rt::GpuScanWork> _items;
+};
+
+/// Card-free session backend verifying `gpu_landing=true` and handing out scripted cursors.
+class FakeGpuSessionBackend final : public es::IGpuSessionBackend {
+ public:
+  std::shared_ptr<es::IGpuRowGroupCursor> open_session(std::vector<slice_rt::RowGroupScanRequest> requests,
+                                                       slice_rt::ScanSessionOptions const& options) override
+  {
+    ++opened_sessions;
+    last_options = options;
+    opened_request_counts.push_back(requests.size());
+    if (!scripted_cursors.empty()) {
+      auto cursor = std::move(scripted_cursors.front());
+      scripted_cursors.pop_front();
+      return cursor;
+    }
+    auto cursor = std::make_shared<FakeGpuRowGroupCursor>(std::deque<slice_rt::GpuScanWork>{});
+    default_cursors.push_back(cursor);
+    return cursor;
+  }
+
+  void record_scan_telemetry(std::string const&,
+                             slice_rt::RowGroupScanStats const&,
+                             double,
+                             std::size_t,
+                             std::size_t,
+                             slice_rt::ScanAheadStats const*) override
+  {
+    ++telemetry_calls;
+  }
+
+  std::size_t opened_sessions = 0;
+  std::size_t telemetry_calls = 0;
+  slice_rt::ScanSessionOptions last_options{};
+  std::vector<std::size_t> opened_request_counts;
+  std::deque<std::shared_ptr<FakeGpuRowGroupCursor>> scripted_cursors;
+  std::vector<std::shared_ptr<FakeGpuRowGroupCursor>> default_cursors;
+};
+
+}  // namespace
+
+TEST_CASE("GpuReceiveBufferManager registers 64 KiB-aligned physical cudaMalloc once per card",
+          "[espresso][solid][scan]")
+{
+  auto registrar = std::make_shared<FakeGpuReceiveRegistrar>();
+  constexpr std::uint64_t k_test_arena_bytes = 4ull << 20;
+  es::GpuReceiveBufferManager manager(registrar, k_test_arena_bytes, /*own_device_allocations=*/true);
+
+  CHECK(manager.ensure_registered_card(0) == k_test_arena_bytes);
+  CHECK(manager.ensure_registered_card(3) == k_test_arena_bytes);
+  CHECK(manager.ensure_registered_card(0) == k_test_arena_bytes);
+  CHECK(manager.ensure_registered_card(3) == k_test_arena_bytes);
+
+  REQUIRE(registrar->calls.size() == 2);
+  CHECK(registrar->calls[0].first == 0u);
+  CHECK(registrar->calls[1].first == 3u);
+  for (auto const& [card, buf] : registrar->calls) {
+    CHECK(buf.device_address != 0u);
+    CHECK((buf.device_address % es::GpuReceiveBufferManager::k_gpu_page_bytes) == 0u);
+    CHECK(buf.bytes == k_test_arena_bytes);
+    CHECK(buf.gpu_pci_bdf.size() == 12u);
+    CHECK(buf.gpu_pci_bdf[4] == ':');
+    CHECK(buf.gpu_pci_bdf[7] == ':');
+    CHECK(buf.gpu_pci_bdf[10] == '.');
+  }
+}
+
+TEST_CASE("RollingSplitPrefetcher queues all upcoming splits and refills active heads on adopt",
+          "[espresso][solid][scan]")
+{
+  auto meta            = std::make_shared<slice_rt::ParquetFileMeta>();
+  meta->original_path  = "/mnt/dpu-olap/lake8/d0/rolling.parquet";
+  meta->canonical_path = meta->original_path;
+  meta->card_index     = 0u;
+  meta->row_groups.resize(6);
+  for (uint32_t rg = 0; rg < 6; ++rg) { meta->row_groups[rg].row_group_idx = rg; }
+
+  auto state   = std::make_shared<es::scan_state>();
+  state->label = "/mnt/dpu-olap/lake8/d0";
+  state->files = {meta};
+  state->predicates.resize(1);
+  state->predicates[0].resize(6);
+  for (uint32_t rg = 0; rg < 6; ++rg) {
+    state->predicates[0][rg] = std::make_shared<std::vector<slice_rt::PredicateChunkSpec> const>();
+  }
+  state->projection_leaves = {0u};
+  state->column_types      = {cudf::data_type{cudf::type_id::INT64}};
+
+  auto registrar = std::make_shared<FakeGpuReceiveRegistrar>();
+  auto manager   = std::make_shared<es::GpuReceiveBufferManager>(registrar, 4ull << 20, /*own_device_allocations=*/true);
+  auto backend   = std::make_shared<FakeGpuSessionBackend>();
+  es::RollingSplitPrefetcher prefetcher(state, manager, backend, /*max_active_heads=*/2, /*head_rgs_per_card=*/1);
+
+  std::vector<std::shared_ptr<scan::parquet_split_info>> splits;
+  splits.reserve(6);
+  for (uint32_t i = 0; i < 6; ++i) {
+    auto sp = std::make_shared<scan::parquet_split_info>(std::vector<scan::scan_info::fadvise_entry>{});
+    scan::row_group_slice slice(nullptr,
+                                meta->original_path,
+                                {static_cast<cudf::size_type>(i)},
+                                /*estimated_output_bytes=*/0,
+                                /*estimated_decode_working_bytes=*/0,
+                                /*reserved_compressed_bytes=*/0,
+                                nullptr,
+                                /*file_index=*/0);
+    sp->rg_slices = {std::move(slice)};
+    splits.push_back(std::move(sp));
+  }
+  for (uint32_t i = 0; i < 6; ++i) {
+    prefetcher.on_split(*splits[i], /*readable_ahead=*/true);
+  }
+
+  // Only 2 heads launch immediately; splits 2..5 remain queued in FIFO order (never dropped).
+  CHECK(backend->opened_sessions == 2u);
+  CHECK(backend->last_options.gpu_landing);
+  CHECK(backend->last_options.session_class == slice_rt::ScanSessionClass::BACKGROUND);
+  CHECK(prefetcher.active_head_count() == 2u);
+  CHECK(prefetcher.pending_split_count() == 4u);
+
+  // Adopting each split immediately refills the next queued split so all 6 splits get prefetched.
+  for (uint32_t i = 0; i < 6; ++i) {
+    auto head = prefetcher.adopt(splits[i].get(), splits[i]->rg_slices);
+    REQUIRE(head.has_value());
+    CHECK(head->row_groups.contains({meta->canonical_path, i}));
+  }
+  CHECK(backend->opened_sessions == 6u);
+  CHECK(prefetcher.active_head_count() == 0u);
+  CHECK(prefetcher.pending_split_count() == 0u);
+}
+
+TEST_CASE("GpuScanAdmissionPolicy detects host-deferred string predicates while preserving card predicates",
+          "[espresso][solid][scan]")
+{
+  namespace dr = ::verilator_slice::dual_ring;
+  slice_rt::ParquetRowGroupMeta rg{};
+  rg.columns.resize(2);
+  rg.columns[0].has_dictionary_page = false;
+  rg.columns[0].has_min_max         = false;
+  rg.columns[1].has_dictionary_page = true;
+
+  // Integer predicate on non-dictionary column stays on cards.
+  slice_rt::PredicateChunkSpec int_pred{};
+  int_pred.leaf_idx          = 0u;
+  int_pred.is_string_matcher = false;
+  CHECK_FALSE(es::GpuScanAdmissionPolicy::would_defer_predicate_to_host(rg, {&int_pred, 1}, int_pred));
+
+  // Explicit host_only predicate must be stripped.
+  slice_rt::PredicateChunkSpec host_pred = int_pred;
+  host_pred.host_only                    = true;
+  CHECK(es::GpuScanAdmissionPolicy::would_defer_predicate_to_host(rg, {&host_pred, 1}, host_pred));
+
+  // Non-dictionary byte-reading Dual-Ring string program that may match empty string -> deferred to host.
+  dr::StrHeaderCfg empty_possible_hdr{};
+  empty_possible_hdr.str_op           = dr::STR_OP_LEX_RANGE;
+  empty_possible_hdr.empty_impossible = false;
+  auto const w_possible               = dr::pack_str_header(empty_possible_hdr);
+  slice_rt::PredicateChunkSpec str_possible{};
+  str_possible.leaf_idx          = 0u;
+  str_possible.is_string_matcher = true;
+  str_possible.intervals.push_back(slice_rt::Interval64{w_possible.first, w_possible.second});
+  CHECK(es::GpuScanAdmissionPolicy::would_defer_predicate_to_host(rg, {&str_possible, 1}, str_possible));
+
+  // Same program on a dictionary column stays on cards.
+  str_possible.leaf_idx = 1u;
+  CHECK_FALSE(es::GpuScanAdmissionPolicy::would_defer_predicate_to_host(rg, {&str_possible, 1}, str_possible));
+
+  // Same program on non-dictionary column with `empty_impossible = true` stays on cards.
+  dr::StrHeaderCfg empty_impossible_hdr{};
+  empty_impossible_hdr.str_op           = dr::STR_OP_LEX_RANGE;
+  empty_impossible_hdr.empty_impossible = true;
+  auto const w_impossible               = dr::pack_str_header(empty_impossible_hdr);
+  slice_rt::PredicateChunkSpec str_impossible{};
+  str_impossible.leaf_idx          = 0u;
+  str_impossible.is_string_matcher = true;
+  str_impossible.intervals.push_back(slice_rt::Interval64{w_impossible.first, w_impossible.second});
+  CHECK_FALSE(es::GpuScanAdmissionPolicy::would_defer_predicate_to_host(rg, {&str_impossible, 1}, str_impossible));
+}
+
+TEST_CASE("GpuSplitDecoder coalesces micro-batches, releases keepalives promptly, and refuses host fallback",
+          "[espresso][solid][gpu_unpack][scan]")
+{
+  using namespace ::verilator_slice;
+  rmm::cuda_stream stream;
+  ::cuda::stream_ref const sref{stream.value()};
+  auto mr = rmm::mr::get_current_device_resource_ref();
+
+  auto make_i64_rg = [&](uint32_t rg_idx, std::vector<int64_t> const& vals) {
+    uint32_t const n       = static_cast<uint32_t>(vals.size());
+    uint32_t const vec_b   = n * 8u;
+    uint32_t const vec_sec = align_up_64(vec_b);
+    uint32_t const dir_off = vec_sec;
+    std::vector<uint8_t> buf(dir_off + 128u, 0u);
+    std::memcpy(buf.data(), vals.data(), vec_b);
+
+    PageDirectoryEntry pde{};
+    pde.magic              = PAGE_DIR_MAGIC;
+    pde.enc_kind           = ENC_FIXED_PLAIN;
+    pde.vector_width_mode  = VEC_SCALAR;
+    pde.bit_width          = 64u;
+    pde.page_rows          = n;
+    pde.surviving_rows     = n;
+    pde.non_null_survivors = n;
+    pde.stored_page_bytes  = vec_b;
+    pde.vec_bytes          = vec_b;
+    std::memcpy(buf.data() + dir_off, &pde, sizeof(pde));
+
+    ChunkFooter ftr{};
+    ftr.magic                 = CHUNK_FOOTER_MAGIC;
+    ftr.page_count            = 1u;
+    ftr.total_rows            = n;
+    ftr.surviving_rows        = n;
+    ftr.vec_section_bytes     = vec_sec;
+    ftr.dir_offset            = dir_off;
+    ftr.stored_chunk_bytes    = vec_b;
+    ftr.emitted_payload_bytes = vec_b;
+    ftr.error_code            = SLICE_ERR_OK;
+    ftr.aux_offset            = vec_sec;
+    std::memcpy(buf.data() + dir_off + 64u, &ftr, sizeof(ftr));
+
+    auto dev_buf = std::make_shared<rmm::device_buffer>(buf.data(), buf.size(), sref, mr);
+    stream.synchronize();
+    auto rg         = std::make_shared<slice_rt::GpuRowGroupResult>();
+    rg->file_path   = "/mnt/dpu-olap/lake8/d0/decoder.parquet";
+    rg->card_index  = 0u;
+    rg->keepalive   = dev_buf;
+    rg->columns     = {{0u, static_cast<uint8_t>(slice_rt::HwPhysicalType::INT64), {0, 0, 0}, 0u, 1u}};
+    slice_rt::gpu_unpack::GpuChunkSegment seg{};
+    seg.extent_address     = reinterpret_cast<uint64_t>(dev_buf->data());
+    seg.chunk_bytes        = buf.size();
+    seg.aux_offset         = vec_sec;
+    seg.dir_offset         = dir_off;
+    seg.page_count         = 1u;
+    seg.single_v1_encoding = -1;
+    seg.codec              = slice_rt::PARQUET_CODEC_UNCOMPRESSED;
+    seg.hw_type            = static_cast<uint8_t>(slice_rt::HwPhysicalType::INT64);
+    rg->segments           = {seg};
+    rg->directory.version        = slice_rt::gpu_unpack::GPU_UNPACK_DIRECTORY_VERSION;
+    rg->directory.rg_idx         = rg_idx;
+    rg->directory.total_rows     = n;
+    rg->directory.surviving_rows = n;
+    rg->directory.column_count   = 1u;
+    rg->directory.segment_count  = 1u;
+    rg->directory.columns        = rg->columns.data();
+    rg->directory.segments       = rg->segments.data();
+    return std::pair{rg, std::weak_ptr<void>(dev_buf)};
+  };
+
+  auto meta            = std::make_shared<slice_rt::ParquetFileMeta>();
+  meta->original_path  = "/mnt/dpu-olap/lake8/d0/decoder.parquet";
+  meta->canonical_path = meta->original_path;
+  meta->card_index     = 0u;
+  meta->row_groups.resize(2);
+  meta->row_groups[0].row_group_idx = 0u;
+  meta->row_groups[1].row_group_idx = 1u;
+
+  auto state   = std::make_shared<es::scan_state>();
+  state->label = "/mnt/dpu-olap/lake8/d0";
+  state->files = {meta};
+  state->predicates.resize(1);
+  state->predicates[0] = {
+    std::make_shared<std::vector<slice_rt::PredicateChunkSpec> const>(),
+    std::make_shared<std::vector<slice_rt::PredicateChunkSpec> const>(),
+  };
+  state->projection_leaves      = {0u};
+  state->column_types           = {cudf::data_type{cudf::type_id::INT64}};
+  state->filters_exact_on_cards = true;
+
+  auto plan = std::make_shared<scan::scan_plan>();
+  scan::scan_plan::data_column dc{};
+  dc.name        = "id";
+  dc.primary_idx = 0u;
+  plan->data_columns.push_back(dc);
+
+  auto info = std::make_shared<scan::parquet_split_info>(std::vector<scan::scan_info::fadvise_entry>{});
+  scan::row_group_slice slice(nullptr,
+                              meta->original_path,
+                              {0, 1},
+                              /*estimated_output_bytes=*/0,
+                              /*estimated_decode_working_bytes=*/0,
+                              /*reserved_compressed_bytes=*/0,
+                              nullptr,
+                              /*file_index=*/0);
+  info->rg_slices = {std::move(slice)};
+
+  scan::prepared_split split;
+  split.info   = info;
+  split.plan   = plan;
+  split.slices = info->rg_slices;
+
+  auto [rg0, weak0] = make_i64_rg(0u, {10, 20, 30});
+  auto [rg1, weak1] = make_i64_rg(1u, {40, 50});
+  std::deque<slice_rt::GpuScanWork> work_items;
+  slice_rt::GpuScanWork w0;
+  w0.gpu = std::move(rg0);
+  slice_rt::GpuScanWork w1;
+  w1.gpu = std::move(rg1);
+  work_items.push_back(std::move(w0));
+  work_items.push_back(std::move(w1));
+
+  auto cursor    = std::make_shared<FakeGpuRowGroupCursor>(std::move(work_items));
+  auto registrar = std::make_shared<FakeGpuReceiveRegistrar>();
+  auto manager   = std::make_shared<es::GpuReceiveBufferManager>(registrar, 4ull << 20, /*own_device_allocations=*/true);
+  auto backend   = std::make_shared<FakeGpuSessionBackend>();
+  backend->scripted_cursors.push_back(cursor);
+
+  es::GpuSplitDecoder decoder(state, nullptr, manager, backend, nullptr);
+  auto decoded = decoder.decode(split, sref, mr);
+
+  // Both RGs coalesced via `try_next_gpu_row_group()`, keepalives released immediately, telemetry recorded.
+  CHECK(cursor->try_next_calls >= 1u);
+  CHECK(weak0.expired());
+  CHECK(weak1.expired());
+  CHECK(backend->telemetry_calls == 1u);
+  CHECK(decoded.batch.state == scan::filter_state::ROW_FILTERED);
+  REQUIRE(decoded.batch.table.view().num_rows() == 5);
+  std::vector<int64_t> got(5);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+    got.data(), decoded.batch.table.view().column(0).data<int64_t>(), 5 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream.value()));
+  stream.synchronize();
+  CHECK(got == std::vector<int64_t>{10, 20, 30, 40, 50});
+
+  // Check hard refusal of any non-empty host-unpacked fallback result.
+  auto host_rg            = std::make_shared<slice_rt::RowGroupScanResult>();
+  host_rg->file_path      = meta->original_path;
+  host_rg->rg_idx         = 0u;
+  host_rg->surviving_rows = 3u;
+  slice_rt::GpuScanWork bad_host;
+  bad_host.host = std::move(host_rg);
+  std::deque<slice_rt::GpuScanWork> bad_items;
+  bad_items.push_back(std::move(bad_host));
+  backend->scripted_cursors.push_back(std::make_shared<FakeGpuRowGroupCursor>(std::move(bad_items)));
+  CHECK_THROWS_AS(decoder.decode(split, sref, mr), std::runtime_error);
 }

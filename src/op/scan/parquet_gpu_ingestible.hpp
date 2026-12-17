@@ -96,6 +96,8 @@ class parquet_gpu_ingestible : public gpu_ingestible {
   void set_decode_override(decode_fn decode) { _core.set_decode_override(std::move(decode)); }
   /// See parquet_scan_core::set_decoder_reads_files.
   void set_decoder_reads_files() noexcept { _core.set_decoder_reads_files(); }
+  /// See parquet_scan_core::set_split_listener.
+  void set_split_listener(split_listener listener) { _core.set_split_listener(std::move(listener)); }
   /// See parquet_scan_core::key_range_row_groups.
   [[nodiscard]] std::vector<std::vector<cudf::size_type>> key_range_row_groups(
     parquet_split_info const& split) const

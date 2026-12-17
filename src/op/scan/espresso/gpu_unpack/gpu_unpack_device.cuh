@@ -142,6 +142,20 @@ struct page_entry {
   uint32_t segment;
 };
 
+/// How a raw-bypass string page was cached in `workspace` between `raw_pages_kernel(1)` and `raw_pages_kernel(2)`.
+enum raw_cache_mode : uint32_t {
+  raw_cache_none              = 0u,
+  raw_cache_compacted_chars   = 1u,  // raw_cache[offset .. offset + size) holds the page's surviving characters
+  raw_cache_decompressed_body = 2u,  // raw_cache[offset .. offset + size) holds the Snappy-decompressed page body
+};
+
+/// Per-page cache descriptor bridging pass 1 (lengths) and pass 2 (characters) of `raw_pages_kernel`.
+struct raw_page_cache {
+  uint64_t offset;
+  uint32_t size;
+  uint32_t mode;
+};
+
 /// The result block's header in device memory (the host parses it, `unpacker::parse_results`).
 struct results_header {
   int32_t code;
@@ -172,6 +186,10 @@ struct kernel_context {
   page_entry* pages;
   unsigned long long* page_chars;       // pass A: characters of each string page
   unsigned long long* page_char_bases;  // characters before each string page in its column (absolute)
+  raw_page_cache* raw_caches;           // pass 1 -> pass 2 cache descriptors for raw-bypass string pages
+  unsigned long long* raw_cache_used;   // bump allocator cursor inside `raw_cache`
+  uint8_t* raw_cache;                   // bounded device cache for raw-bypass string pages
+  uint64_t raw_cache_capacity;          // bytes available in `raw_cache`
   uint8_t* workspace;
   uint32_t segment_count;
   uint32_t column_count;
@@ -841,6 +859,42 @@ __device__ inline void store_value(column_output const& out, uint64_t row, uint6
       break;
     case output_kind::string: break;
   }
+}
+
+/// Copy `bytes` from `src` to `dst` on a single thread using 32-bit aligned stores for medium/long strings.
+__device__ inline void copy_bytes_unaligned(uint8_t* dst, uint8_t const* src, uint64_t bytes)
+{
+  if (bytes < 8u) {
+    for (uint64_t i = 0; i < bytes; ++i) { dst[i] = src[i]; }
+    return;
+  }
+  uint64_t const head = (4u - (reinterpret_cast<uintptr_t>(dst) & 3u)) & 3u;
+  for (uint64_t i = 0; i < head; ++i) { dst[i] = src[i]; }
+  uint64_t const remain   = bytes - head;
+  uint64_t const words    = remain >> 2;
+  uint32_t* dst_words     = reinterpret_cast<uint32_t*>(dst + head);
+  uint8_t const* src_word = src + head;
+  for (uint64_t w = 0; w < words; ++w) { dst_words[w] = load_u32(src_word + 4u * w); }
+  uint64_t const done = head + (words << 2);
+  for (uint64_t i = done; i < bytes; ++i) { dst[i] = src[i]; }
+}
+
+/// Copy `bytes` from `src` to `dst` cooperatively with all `k_block_threads` threads (coalesced 32-bit writes).
+__device__ inline void copy_bytes_block(uint8_t* dst, uint8_t const* src, uint64_t bytes)
+{
+  if (bytes == 0u) { return; }
+  uint64_t const misalign = (4u - (reinterpret_cast<uintptr_t>(dst) & 3u)) & 3u;
+  uint64_t const head     = misalign < bytes ? misalign : bytes;
+  if (threadIdx.x < head) { dst[threadIdx.x] = src[threadIdx.x]; }
+  uint64_t const remain   = bytes - head;
+  uint64_t const words    = remain >> 2;
+  uint32_t* dst_words     = reinterpret_cast<uint32_t*>(dst + head);
+  uint8_t const* src_word = src + head;
+  for (uint64_t w = threadIdx.x; w < words; w += k_block_threads) {
+    dst_words[w] = load_u32(src_word + 4u * w);
+  }
+  uint64_t const done = head + (words << 2);
+  if (done + threadIdx.x < bytes) { dst[done + threadIdx.x] = src[done + threadIdx.x]; }
 }
 
 /// Set (valid) or clear (NULL) the null-mask bits of the calling lanes' rows; every lane of the warp calls, `active`

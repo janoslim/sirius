@@ -98,6 +98,10 @@ class parquet_scan_core {
   /// The replacement decoder reads the files itself (Espresso's SmartSSD decoder), so this scan's
   /// splits carry no read-ahead hints: the scan manager would otherwise read bytes nobody consumes.
   void set_decoder_reads_files() noexcept { _decoder_reads_files = true; }
+  /// Called with every split the coalescer emits, before the scan manager schedules it, and whether nothing can
+  /// rule out row groups of it before its decode (no dynamic-filter key ranges, no row positions, no field mapping).
+  /// A replacement decoder that reads its own files uses it to start reading the split ahead (Espresso prefetch).
+  void set_split_listener(split_listener listener) { _split_listener = std::move(listener); }
   /// Row groups of each slice of @p split, in rg_slices order, that a read takes once the dynamic
   /// filters' key ranges rule row groups out: the choice decode_metadata_to_table makes, so a
   /// replacement decoder reads no more than the cuDF reader would.
@@ -114,6 +118,7 @@ class parquet_scan_core {
                                           scan_execution_context);
   decode_fn _decode_override;
   bool _decoder_reads_files = false;
+  split_listener _split_listener;
   std::once_flag _materializer_once;
   std::shared_ptr<certified_mapping const> _default_mapping;
   std::optional<default_reader> _default_reader;

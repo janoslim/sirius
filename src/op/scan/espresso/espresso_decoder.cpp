@@ -14,217 +14,314 @@
  * limitations under the License.
  */
 
+// Pure-GPU direct-landing + GPU-unpack split decoder implementation (see espresso_decoder.hpp).
+
 #include "op/scan/espresso/espresso_decoder.hpp"
 
-#include "op/scan/espresso/espresso_columns.hpp"
+#include "op/scan/espresso/espresso_timeline.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
-#include "op/scan/parquet_scan_types.hpp"
+
+#include <config/env_flags.hpp>
 
 #include <rmm/error.hpp>
 
 #include <algorithm>
 #include <array>
-#include <chrono>
-#include <exception>
-#include <map>
-#include <mutex>
+#include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <stop_token>
-#include <thread>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace sirius::op::scan::espresso_scan {
 
 namespace {
 
-/// The requests of one split, interleaved across cards, and where each row group sits in the
-/// split's own order (the order the table's rows follow).
-struct split_requests {
-  std::vector<slice_rt::RowGroupScanRequest> requests;
-  std::map<std::pair<std::string, uint32_t>, std::size_t> order;  // (canonical path, row group)
-  std::size_t planned_row_groups = 0;  // row groups of the split before any pruning
+constexpr char k_prefetch_env[] = "SIRIUS_ESPRESSO_PREFETCH";
+
+/// Production cursor adapter wrapping one `espresso::slice_rt::ScanSession`.
+class RuntimeGpuRowGroupCursor final : public IGpuRowGroupCursor {
+ public:
+  explicit RuntimeGpuRowGroupCursor(std::shared_ptr<slice_rt::ScanSession> session) : _session(std::move(session)) {}
+
+  slice_rt::GpuScanWork next_gpu_row_group() override { return _session->next_gpu_row_group(); }
+
+  std::optional<slice_rt::GpuScanWork> try_next_gpu_row_group() override { return _session->try_next_gpu_row_group(); }
+
+  void cancel() override { _session->cancel(); }
+
+  slice_rt::RowGroupScanStats aggregated_stats() const override { return _session->aggregated_stats(); }
+
+  slice_rt::ScanAheadStats scan_ahead_stats() const override { return _session->scan_ahead_stats(); }
+
+ private:
+  std::shared_ptr<slice_rt::ScanSession> _session;
 };
 
-/// Row groups of each slice that a read takes once the dynamic filters' key ranges ruled row
-/// groups out (the cuDF reader makes the same choice at decode time).
-std::vector<std::vector<cudf::size_type>> row_groups_to_read(prepared_split const& split,
-                                                             parquet_gpu_ingestible const* key_ranges)
-{
-  auto const* physical = dynamic_cast<parquet_split_info const*>(split.info.get());
-  if (physical != nullptr && key_ranges != nullptr) { return key_ranges->key_range_row_groups(*physical); }
-  // A standalone split without retained scan info: read what the split planned.
-  std::vector<std::vector<cudf::size_type>> planned;
-  for (auto const& slice : split.slices) {
-    planned.push_back(slice.row_group_indices);
-  }
-  return planned;
-}
-
-/// One request per row group left, with the scan's card predicates, interleaved across cards in
-/// proportion to their row groups so the cards finish together (as the DuckDB extension does).
-split_requests build_requests(scan_state const& state,
-                              prepared_split const& split,
-                              std::vector<std::vector<cudf::size_type>> const& kept)
-{
-  split_requests out;
-  std::array<std::vector<slice_rt::RowGroupScanRequest>, slice_rt::NUM_SMARTSSD_CARDS> per_card;
-  for (std::size_t i = 0; i < split.slices.size(); ++i) {
-    auto const& slice = split.slices[i];
-    out.planned_row_groups += slice.row_group_indices.size();
-    if (slice.file_index >= state.files.size() || state.files[slice.file_index]->original_path != slice.file_path)
-      throw std::logic_error("Espresso: split file " + slice.file_path + " is not file " +
-                             std::to_string(slice.file_index) + " of the scan");
-    auto const& file = state.files[slice.file_index];
-    for (auto const row_group : kept[i]) {
-      auto const& predicates = state.predicates[slice.file_index].at(static_cast<std::size_t>(row_group));
-      if (!predicates) continue;  // Espresso's min/max pruning: no row of it can match
-      slice_rt::RowGroupScanRequest request;
-      request.file_meta               = file;
-      request.rg_idx                  = static_cast<uint32_t>(row_group);
-      request.predicates              = *predicates;
-      request.projection_leaf_indices = state.projection_leaves;
-      request.page_filters            = state.page_filters;
-      out.order.emplace(std::pair{file->canonical_path, request.rg_idx}, out.order.size());
-      per_card.at(file->card_index).push_back(std::move(request));
-    }
-  }
-  std::size_t total = 0;
-  for (auto const& queue : per_card) {
-    total += queue.size();
-  }
-  out.requests.reserve(total);
-  std::array<std::size_t, slice_rt::NUM_SMARTSSD_CARDS> taken{};
-  while (out.requests.size() < total) {
-    // Take next from the card that has issued the smallest share of its row groups.
-    std::size_t best = slice_rt::NUM_SMARTSSD_CARDS;
-    for (std::size_t card = 0; card < per_card.size(); ++card) {
-      if (taken[card] >= per_card[card].size()) continue;
-      if (best == slice_rt::NUM_SMARTSSD_CARDS ||
-          taken[card] * per_card[best].size() < taken[best] * per_card[card].size()) {
-        best = card;
-      }
-    }
-    out.requests.push_back(std::move(per_card[best][taken[best]++]));
-  }
-  return out;
-}
-
-/// Every result of @p session, unpacked by @p threads threads (the calling one included). A stop
-/// request cancels the session; a failure of any thread cancels it and is rethrown here.
-std::vector<std::shared_ptr<slice_rt::RowGroupScanResult>> drain(slice_rt::ScanSession& session,
-                                                                 unsigned threads,
-                                                                 std::stop_token stop)
-{
-  std::mutex mutex;
-  std::vector<std::shared_ptr<slice_rt::RowGroupScanResult>> results;
-  std::exception_ptr failure;
-  std::stop_callback cancel_on_stop(stop, [&session] { session.cancel(); });
-  auto unpack = [&] {
-    try {
-      while (auto result = session.next_row_group()) {
-        std::lock_guard lock(mutex);
-        results.push_back(std::move(result));
-      }
-    } catch (...) {
-      {
-        std::lock_guard lock(mutex);
-        if (!failure) failure = std::current_exception();
-      }
-      session.cancel();
-    }
-  };
+/// Production session backend delegating to `SliceHostRuntime::shared_instance()`.
+class RuntimeGpuSessionBackend final : public IGpuSessionBackend {
+ public:
+  std::shared_ptr<IGpuRowGroupCursor> open_session(std::vector<slice_rt::RowGroupScanRequest> requests,
+                                                   slice_rt::ScanSessionOptions const& options) override
   {
-    std::vector<std::jthread> helpers;
-    for (unsigned i = 1; i < threads; ++i) {
-      helpers.emplace_back(unpack);
-    }
-    unpack();
-  }  // joins the helpers
-  if (failure) std::rethrow_exception(failure);
-  if (stop.stop_requested()) throw std::runtime_error("scan materialization cancelled");
-  return results;
-}
+    auto session =
+      slice_rt::SliceHostRuntime::shared_instance().create_scan_session(std::move(requests), options);
+    return std::make_shared<RuntimeGpuRowGroupCursor>(std::move(session));
+  }
 
-/// Put the results in split order, so the table's rows follow the split's row groups.
-void sort_by_split_order(std::vector<std::shared_ptr<slice_rt::RowGroupScanResult>>& results,
-                         std::map<std::pair<std::string, uint32_t>, std::size_t> const& order)
+  void record_scan_telemetry(std::string const& label,
+                             slice_rt::RowGroupScanStats const& stats,
+                             double wall_seconds,
+                             std::size_t scanned_row_groups,
+                             std::size_t planned_row_groups,
+                             slice_rt::ScanAheadStats const* scan_ahead) override
+  {
+    slice_rt::SliceHostRuntime::shared_instance().append_scan_telemetry_jsonl(
+      label, stats, wall_seconds, scanned_row_groups, planned_row_groups, nullptr, nullptr, scan_ahead);
+  }
+};
+
+/// Sum the GPU chunk bytes held by one `GpuRowGroupResult` (used to cap micro-batch occupancy of the receive ring).
+std::uint64_t gpu_row_group_landed_bytes(slice_rt::GpuRowGroupResult const& rg) noexcept
 {
-  auto position = [&](slice_rt::RowGroupScanResult const& result) {
-    auto const found = order.find({result.file_path, result.rg_idx});
-    if (found == order.end())
-      throw std::logic_error("Espresso returned row group " + std::to_string(result.rg_idx) + " of " +
-                             result.file_path + ", which the split did not request");
-    return found->second;
-  };
-  for (auto const& result : results) {
-    static_cast<void>(position(*result));  // reject an unknown row group before sorting
+  std::uint64_t bytes = 0;
+  for (auto const& seg : rg.segments) {
+    bytes += seg.chunk_bytes;
   }
-  std::stable_sort(results.begin(), results.end(), [&](auto const& a, auto const& b) {
-    return position(*a) < position(*b);
-  });
-}
-
-/// Decode one split on the SmartSSDs; see espresso_decoder.hpp.
-decode_result decode_split(scan_state const& state,
-                           parquet_gpu_ingestible const* key_ranges,
-                           prepared_split const& split,
-                           ::cuda::stream_ref stream,
-                           rmm::device_async_resource_ref mr)
-{
-  // Step 1: the split must read the data columns the decoder was installed for.
-  auto const& columns = split.plan->data_columns;
-  if (columns.size() != state.projection_leaves.size())
-    throw std::logic_error("Espresso: split reads " + std::to_string(columns.size()) +
-                           " data columns, the decoder was installed for " +
-                           std::to_string(state.projection_leaves.size()));
-  for (std::size_t d = 0; d < columns.size(); ++d) {
-    if (columns[d].primary_idx != state.projection_leaves[d])
-      throw std::logic_error("Espresso: data column " + columns[d].name + " moved after install");
-  }
-
-  // Step 2: requests for the row groups left, one session over them, all results in split order.
-  auto const requested = build_requests(state, split, row_groups_to_read(split, key_ranges));
-  std::vector<std::shared_ptr<slice_rt::RowGroupScanResult>> results;
-  if (!requested.requests.empty()) {
-    auto const started = std::chrono::steady_clock::now();
-    auto& runtime      = slice_rt::SliceHostRuntime::shared_instance();
-    auto session       = runtime.create_scan_session(requested.requests,
-                                               /*preserve_string_dict=*/false,
-                                               /*preserve_numeric_dict=*/false);
-    results            = drain(*session, state.unpack_threads, split.stop);
-    std::chrono::duration<double> const wall = std::chrono::steady_clock::now() - started;
-    runtime.append_scan_telemetry_jsonl(state.label,
-                                        session->aggregated_stats(),
-                                        wall.count(),
-                                        requested.requests.size(),
-                                        requested.planned_row_groups);
-    sort_by_split_order(results, requested.order);
-  }
-
-  // Step 3: one cuDF table; the cards applied every pushed filter exactly only when the scan
-  // setup said so, otherwise Sirius evaluates the whole filter on the GPU.
-  decode_result decoded;
-  decoded.batch.table =
-    owning_table_view{results_to_table(results, state.column_types, pinned_staging_pool::shared(), stream, mr)};
-  decoded.batch.state = state.filters_exact_on_cards ? filter_state::ROW_FILTERED : filter_state::UNFILTERED;
-  return decoded;
+  return bytes;
 }
 
 }  // namespace
 
-decode_fn make_decoder(std::shared_ptr<scan_state const> state, parquet_gpu_ingestible const* key_ranges)
+std::shared_ptr<IGpuSessionBackend> make_runtime_session_backend()
 {
-  return [state = std::move(state), key_ranges](prepared_split const& split,
-                                                materializer_inputs const&,
-                                                cucascade::memory::memory_space const&,
-                                                ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr) {
+  return std::make_shared<RuntimeGpuSessionBackend>();
+}
+
+// ── GpuSplitDecoder ─────────────────────────────────────────────────────────────────────────────
+
+GpuSplitDecoder::GpuSplitDecoder(std::shared_ptr<scan_state const> state,
+                                 parquet_gpu_ingestible const* key_ranges,
+                                 std::shared_ptr<GpuReceiveBufferManager> receive_buffers,
+                                 std::shared_ptr<IGpuSessionBackend> backend,
+                                 std::shared_ptr<RollingSplitPrefetcher> prefetcher)
+  : _state(std::move(state)),
+    _key_ranges(key_ranges),
+    _receive_buffers(std::move(receive_buffers)),
+    _backend(std::move(backend)),
+    _prefetcher(std::move(prefetcher))
+{
+  if (!_state || !_receive_buffers || !_backend) {
+    throw std::invalid_argument("Espresso decoder: state, receive buffer manager, and backend must not be null");
+  }
+}
+
+void GpuSplitDecoder::verify_split_columns(prepared_split const& split) const
+{
+  auto const& columns = split.plan->data_columns;
+  if (columns.size() != _state->projection_leaves.size()) {
+    throw std::logic_error("Espresso: split reads " + std::to_string(columns.size()) +
+                           " data columns, the decoder was installed for " +
+                           std::to_string(_state->projection_leaves.size()));
+  }
+  for (std::size_t d = 0; d < columns.size(); ++d) {
+    if (columns[d].primary_idx != _state->projection_leaves[d]) {
+      throw std::logic_error("Espresso: data column " + columns[d].name + " moved after install");
+    }
+  }
+}
+
+std::vector<std::vector<cudf::size_type>> GpuSplitDecoder::row_groups_to_read(prepared_split const& split) const
+{
+  auto const* physical = dynamic_cast<parquet_split_info const*>(split.info.get());
+  if (physical != nullptr && _key_ranges != nullptr) { return _key_ranges->key_range_row_groups(*physical); }
+  return SplitRequestPlanner::planned_indices_of(split.slices);
+}
+
+decode_result GpuSplitDecoder::decode(prepared_split const& split,
+                                      ::cuda::stream_ref task_stream,
+                                      rmm::device_async_resource_ref mr) const
+{
+  // Step 1: validate split column order and build card-interleaved requests.
+  verify_split_columns(split);
+  auto requested = SplitRequestPlanner::build_interleaved(*_state, split.slices, row_groups_to_read(split));
+  OverlapTimelineRecorder timeline(_state->label,
+                                   reinterpret_cast<std::uintptr_t>(split.info.get()),
+                                   requested.planned_row_groups,
+                                   requested.order.size());
+
+  // Step 2: adopt any pre-started GPU-landing head session (refilling the next queued split's prefetch)
+  //         and submit the foreground GPU-landing session for remaining row groups.
+  std::optional<RollingSplitPrefetcher::PrefetchedHead> head;
+  if (_prefetcher && split.info) { head = _prefetcher->adopt(split.info.get(), split.slices); }
+
+  std::vector<std::shared_ptr<IGpuRowGroupCursor>> sessions;
+  if (head) {
+    sessions.push_back(head->session);
+    timeline.note_head_adopted(head->row_groups.size(), head->started_ns);
+    std::vector<slice_rt::RowGroupScanRequest> remaining;
+    for (auto& request : requested.requests) {
+      if (!head->row_groups.contains({request.file_meta->canonical_path, request.rg_idx})) {
+        remaining.push_back(std::move(request));
+      }
+    }
+    requested.requests = std::move(remaining);
+  }
+
+  std::uint64_t receive_bytes_per_card = _receive_buffers->bytes_per_card();
+  if (!requested.requests.empty()) {
+    receive_bytes_per_card = _receive_buffers->ensure_registered_for(requested.requests);
+    slice_rt::ScanSessionOptions options;
+    options.preserve_string_dict  = false;
+    options.preserve_numeric_dict = false;
+    options.allow_materialize     = false;
+    options.gpu_landing           = true;
+    sessions.push_back(_backend->open_session(std::move(requested.requests), options));
+    timeline.note_foreground_submit(OverlapTimelineRecorder::now_ns());
+  }
+
+  // Cancel all GPU-landing sessions promptly if Sirius aborts this split.
+  std::stop_callback cancel_on_stop(split.stop, [&sessions] {
+    for (auto const& session : sessions) {
+      session->cancel();
+    }
+  });
+
+  // Step 3: drain ready `GpuRowGroupResult`s in non-blocking micro-batches and unpack 100% on GPU.
+  GpuMicrobatchUnpacker unpacker(mr);
+  std::vector<std::unique_ptr<cudf::table>> batch_tables;
+  // Cap per-card held wave bytes in one micro-batch to half the receive ring so Stage 3 never stalls.
+  std::uint64_t const max_held_per_card = std::max<std::uint64_t>(1, receive_bytes_per_card / 2);
+
+  auto accept_work = [&](slice_rt::GpuScanWork&& work,
+                         std::vector<std::pair<std::size_t, std::shared_ptr<slice_rt::GpuRowGroupResult>>>& batch,
+                         std::array<std::uint64_t, slice_rt::NUM_SMARTSSD_CARDS>& held_per_card) {
+    std::uint64_t const recv_ns = OverlapTimelineRecorder::now_ns();
+    if (work.host) {
+      // Pure-GPU mandate: 0-row pruned RGs carry no data; any non-empty host-unpacked RG is an explicit error.
+      if (work.host->surviving_rows == 0) { return; }
+      throw std::runtime_error("Espresso Sirius refuses host-unpacked row group (" + work.host->file_path + " rg " +
+                               std::to_string(work.host->rg_idx) + ", rows=" +
+                               std::to_string(work.host->surviving_rows) + ")");
+    }
+    if (!work.gpu) { return; }
+
+    auto rg          = std::move(work.gpu);
+    auto const key   = rg_key{rg->file_path, rg->directory.rg_idx};
+    auto const found = requested.order.find(key);
+    if (found == requested.order.end()) {
+      if (head && head->row_groups.contains(key)) {
+        timeline.note_head_unrequested();
+        return;  // drops `rg` immediately, returning GPU receive extent
+      }
+      throw std::logic_error("Espresso returned row group " + std::to_string(rg->directory.rg_idx) + " of " +
+                             rg->file_path + ", which the split did not request");
+    }
+
+    timeline.record_row_group(*rg, recv_ns);
+    if (rg->card_index < slice_rt::NUM_SMARTSSD_CARDS) {
+      held_per_card[rg->card_index] += gpu_row_group_landed_bytes(*rg);
+    }
+    if (rg->directory.surviving_rows == 0) {
+      return;  // drops `rg` immediately, releasing GPU receive extent without launching kernels
+    }
+    batch.emplace_back(found->second, std::move(rg));
+  };
+
+  for (auto const& session : sessions) {
+    while (true) {
+      if (split.stop.stop_requested()) {
+        for (auto const& s : sessions) { s->cancel(); }
+        throw std::runtime_error("scan materialization cancelled");
+      }
+      std::uint64_t const wait_start_ns = OverlapTimelineRecorder::now_ns();
+      auto first                        = session->next_gpu_row_group();
+      timeline.add_csd_wait_ns(OverlapTimelineRecorder::now_ns() - wait_start_ns);
+      if (first.eof()) { break; }
+
+      std::vector<std::pair<std::size_t, std::shared_ptr<slice_rt::GpuRowGroupResult>>> batch;
+      batch.reserve(k_max_microbatch_rgs);
+      std::array<std::uint64_t, slice_rt::NUM_SMARTSSD_CARDS> held_per_card{};
+      accept_work(std::move(first), batch, held_per_card);
+
+      // Greedily coalesce additional already-landed row groups with zero blocking wait.
+      while (batch.size() < k_max_microbatch_rgs) {
+        bool const near_cap = std::any_of(
+          held_per_card.begin(), held_per_card.end(), [&](std::uint64_t held) { return held >= max_held_per_card; });
+        if (near_cap) { break; }
+        auto extra = session->try_next_gpu_row_group();
+        if (!extra || extra->eof()) { break; }
+        accept_work(std::move(*extra), batch, held_per_card);
+      }
+
+      if (batch.empty()) { continue; }
+      std::sort(batch.begin(), batch.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+      std::vector<std::shared_ptr<slice_rt::GpuRowGroupResult>> ordered;
+      ordered.reserve(batch.size());
+      for (auto& [pos, rg] : batch) { ordered.push_back(std::move(rg)); }
+
+      gpu_batch_timing timing{};
+      auto table = unpacker.unpack_batch(ordered, _state->column_types, mr, &timing);
+      // `unpack_batch` synchronized `_unpack_stream`: drop `ordered` now to free GPU receive extents.
+      std::size_t const unpacked_count = ordered.size();
+      ordered.clear();
+      batch.clear();
+
+      timeline.record_microbatch(unpacked_count, timing.decode_ms, timing.strings_ms);
+      batch_tables.push_back(std::move(table));
+    }
+  }
+
+  // Step 4: hand unpacked columns to Sirius's `task_stream` (zero-copy when <= 1 micro-batch) and emit telemetry.
+  float gpu_concat_ms = 0.0f;
+  decode_result decoded;
+  decoded.batch.table =
+    owning_table_view{unpacker.handoff_and_join(batch_tables, _state->column_types, task_stream, mr, &gpu_concat_ms)};
+  decoded.batch.state = _state->filters_exact_on_cards ? filter_state::ROW_FILTERED : filter_state::UNFILTERED;
+  timeline.finish_and_emit(*_backend, sessions, static_cast<std::size_t>(decoded.batch.table.view().num_rows()),
+                           gpu_concat_ms);
+  return decoded;
+}
+
+// ── Production wiring factories ─────────────────────────────────────────────────────────────────
+
+std::shared_ptr<RollingSplitPrefetcher> make_prefetcher(std::shared_ptr<scan_state const> state)
+{
+  if (!slice_rt::env_switch(k_prefetch_env, /*unset_value=*/true)) { return nullptr; }
+  return std::make_shared<RollingSplitPrefetcher>(
+    std::move(state), GpuReceiveBufferManager::shared(), make_runtime_session_backend());
+}
+
+decode_fn make_decoder(std::shared_ptr<scan_state const> state,
+                       parquet_gpu_ingestible const* key_ranges,
+                       std::shared_ptr<RollingSplitPrefetcher> prefetch)
+{
+  auto decoder = std::make_shared<GpuSplitDecoder>(
+    state, key_ranges, GpuReceiveBufferManager::shared(), make_runtime_session_backend(), std::move(prefetch));
+  return [label = state->label, decoder = std::move(decoder)](prepared_split const& split,
+                                                              materializer_inputs const&,
+                                                              cucascade::memory::memory_space const&,
+                                                              ::cuda::stream_ref stream,
+                                                              rmm::device_async_resource_ref mr) {
     try {
-      return decode_split(*state, key_ranges, split, stream, mr);
+      return decoder->decode(split, stream, mr);
     } catch (rmm::out_of_memory const&) {
-      throw;  // Sirius retries a task that ran out of GPU memory; keep the type it retries on.
+      throw;  // Sirius retries a task that ran out of GPU memory; preserve the exception type.
     } catch (std::exception const& error) {
-      throw std::runtime_error("Espresso scan of " + state->label + " failed: " + error.what());
+      throw std::runtime_error("Espresso GPU scan of " + label + " failed: " + error.what());
+    }
+  };
+}
+
+split_listener make_split_listener(std::shared_ptr<RollingSplitPrefetcher> prefetch)
+{
+  return [prefetch = std::move(prefetch)](parquet_split_info const& split, bool readable_ahead) {
+    try {
+      prefetch->on_split(split, readable_ahead);
+    } catch (std::exception const& error) {
+      std::fprintf(stderr, "sirius_espresso: GPU-landing prefetch not started (%s)\n", error.what());
     }
   };
 }

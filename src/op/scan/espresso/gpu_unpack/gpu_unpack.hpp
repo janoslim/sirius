@@ -216,6 +216,10 @@ class unpacker {
   std::size_t _pages_offset = 0;
   std::size_t _page_chars_offset = 0;
   std::size_t _page_char_bases_offset = 0;
+  std::size_t _raw_caches_offset = 0;
+  std::size_t _raw_cache_used_offset = 0;
+  std::size_t _raw_cache_offset = 0;
+  std::size_t _raw_cache_capacity = 0;
   uint32_t _segment_count = 0;
   uint32_t _column_count = 0;
   uint32_t _page_count = 0;

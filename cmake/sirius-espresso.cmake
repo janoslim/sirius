@@ -72,9 +72,13 @@ endif()
 target_sources(
   sirius_objects
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/gpu_unpack/gpu_unpack.cu"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_admission.cpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_columns.cpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_decoder.cpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_gpu_receive.cpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_prefetcher.cpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_scan.cpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_timeline.cpp"
           "${_espresso_lowering_dir}/table_filter_lowering.cpp")
 target_include_directories(sirius_objects PRIVATE ${_espresso_include_dirs})
 # Tests link sirius_core and include the runtime header for its card-free test hooks.

@@ -332,6 +332,10 @@ class parquet_split_info : public scan_info {
   std::vector<std::vector<cudf::io::text::byte_range_info>> _column_chunk_ranges;
 };
 
+/// Espresso prefetch hook (set only by the Espresso decoder; parquet_scan_core::set_split_listener): every emitted split
+/// and whether it can be read in full before its decode (nothing can rule out row groups of it any more).
+using split_listener = std::function<void(parquet_split_info const& split, bool readable_ahead)>;
+
 //===----------------------------------------------------------------------===//
 // parquet_file_scan_info
 //===----------------------------------------------------------------------===//

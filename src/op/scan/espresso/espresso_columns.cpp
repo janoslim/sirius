@@ -20,6 +20,7 @@
 #include "cudf/column_data_buffer.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/concatenate.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
@@ -366,6 +367,370 @@ std::size_t plan_staging(std::vector<column_layout>& layouts)
 bool can_convert(slice_rt::HwPhysicalType hw_type, cudf::data_type type)
 {
   return find_copy_rule(hw_type, type).has_value();
+}
+
+gpu_unpack::output_kind gpu_output_kind(slice_rt::HwPhysicalType hw_type, cudf::data_type type)
+{
+  switch (copy_rule(hw_type, type)) {
+    case value_copy::same_width:
+      return hw_type == slice_rt::HwPhysicalType::INT64 ? gpu_unpack::output_kind::int64
+                                                        : gpu_unpack::output_kind::int32;
+    case value_copy::int32_to_int16: return gpu_unpack::output_kind::int32_to_int16;
+    case value_copy::int32_to_int8: return gpu_unpack::output_kind::int32_to_int8;
+    case value_copy::int64_to_int32: return gpu_unpack::output_kind::int64_to_int32;
+    case value_copy::bool_to_bool8: return gpu_unpack::output_kind::boolean_to_bool8;
+    case value_copy::strings: return gpu_unpack::output_kind::string;
+  }
+  throw std::invalid_argument("Espresso: unsupported GPU output conversion");
+}
+
+namespace {
+
+/// RAII wrapper for a timing-enabled CUDA event so exceptions never leak event handles.
+struct scoped_cuda_event {
+  cudaEvent_t handle = nullptr;
+  scoped_cuda_event() { CUDF_CUDA_TRY(cudaEventCreate(&handle)); }
+  ~scoped_cuda_event()
+  {
+    if (handle != nullptr) cudaEventDestroy(handle);
+  }
+  scoped_cuda_event(scoped_cuda_event const&)            = delete;
+  scoped_cuda_event& operator=(scoped_cuda_event const&) = delete;
+};
+
+}  // namespace
+
+std::unique_ptr<cudf::table> make_empty_gpu_table(std::span<cudf::data_type const> types,
+                                                  ::cuda::stream_ref stream,
+                                                  rmm::device_async_resource_ref mr)
+{
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.reserve(types.size());
+  for (auto const& type : types) {
+    if (type.id() == cudf::type_id::STRING) {
+      auto offsets = cudf::make_fixed_width_column(
+        cudf::data_type{cudf::type_id::INT32}, 1, cudf::mask_state::UNALLOCATED, stream, mr);
+      CUDF_CUDA_TRY(cudaMemsetAsync(offsets->mutable_view().head<uint8_t>(), 0, sizeof(int32_t), stream.get()));
+      auto chars = sirius::make_column_data_buffer(0, stream, mr);
+      auto empty_mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
+      columns.push_back(cudf::make_strings_column(0,
+                                                  std::move(offsets),
+                                                  sirius::strings_data_buffer(std::move(chars)),
+                                                  0,
+                                                  std::move(empty_mask)));
+    } else {
+      columns.push_back(cudf::make_fixed_width_column(type, 0, cudf::mask_state::UNALLOCATED, stream, mr));
+    }
+  }
+  return std::make_unique<cudf::table>(std::move(columns));
+}
+
+std::unique_ptr<cudf::table> gpu_row_groups_to_table(
+  std::span<std::shared_ptr<slice_rt::GpuRowGroupResult> const> row_groups,
+  std::span<cudf::data_type const> types,
+  cudaStream_t unpack_stream,
+  rmm::device_async_resource_ref mr,
+  rmm::device_buffer& workspace,
+  gpu_batch_timing* timing)
+{
+  ::cuda::stream_ref const stream_ref{unpack_stream};
+  auto const num_cols = types.size();
+  if (timing != nullptr) { *timing = {}; }
+
+  // Step 1: validate directories, sum surviving rows across the micro-batch, and detect nullable/string columns.
+  std::uint64_t total_rows = 0;
+  std::vector<gpu_unpack::output_kind> kinds(num_cols);
+  std::vector<bool> kind_set(num_cols, false);
+  std::vector<bool> any_nullable(num_cols, false);
+  std::vector<std::size_t> ws_offsets;
+  ws_offsets.reserve(row_groups.size());
+  std::size_t total_ws_bytes = 0;
+
+  for (auto const& rg : row_groups) {
+    if (!rg) throw std::invalid_argument("Espresso GPU unpack: null GpuRowGroupResult");
+    auto const& dir = rg->directory;
+    if (dir.flags != 0u) {
+      throw std::runtime_error("Espresso GPU unpack: row group requires unsupported host work (flags=" +
+                               std::to_string(dir.flags) + ")");
+    }
+    if (dir.column_count != num_cols) {
+      throw std::invalid_argument("Espresso GPU unpack: row group has " + std::to_string(dir.column_count) +
+                                  " columns, expected " + std::to_string(num_cols));
+    }
+    total_rows += dir.surviving_rows;
+    if (total_rows > static_cast<std::uint64_t>(std::numeric_limits<cudf::size_type>::max())) {
+      throw std::invalid_argument("Espresso GPU unpack: micro-batch rows exceed cuDF column limit");
+    }
+    for (std::size_t c = 0; c < num_cols; ++c) {
+      auto const& col   = dir.columns[c];
+      auto const hw     = static_cast<slice_rt::HwPhysicalType>(col.hw_type);
+      auto const kind   = gpu_output_kind(hw, types[c]);
+      if (kind_set[c] && kinds[c] != kind) {
+        throw std::invalid_argument("Espresso GPU unpack: column " + std::to_string(c) +
+                                    " changed physical storage type within micro-batch");
+      }
+      kinds[c]    = kind;
+      kind_set[c] = true;
+      for (std::uint32_t s = 0; s < col.segment_count; ++s) {
+        if (dir.segments[col.first_segment + s].is_nullable != 0u) { any_nullable[c] = true; }
+      }
+    }
+    ws_offsets.push_back(total_ws_bytes);
+    total_ws_bytes += align_up(gpu_unpack::unpacker::workspace_bytes(dir), k_staging_alignment);
+  }
+
+  if (total_rows == 0) { return make_empty_gpu_table(types, stream_ref, mr); }
+
+  // Step 2: allocate target cuDF buffers once for the entire micro-batch and resize the reusable GPU workspace.
+  auto const batch_rows = static_cast<cudf::size_type>(total_rows);
+  using null_mask_buf   = decltype(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream_ref, mr));
+  using char_data_buf   = decltype(sirius::make_column_data_buffer(0, stream_ref, mr));
+  std::vector<std::unique_ptr<cudf::column>> fixed_cols(num_cols);
+  std::vector<std::unique_ptr<cudf::column>> str_offsets(num_cols);
+  std::vector<std::optional<null_mask_buf>> masks(num_cols);
+  bool has_strings = false;
+
+  for (std::size_t c = 0; c < num_cols; ++c) {
+    if (any_nullable[c]) {
+      masks[c].emplace(cudf::create_null_mask(batch_rows, cudf::mask_state::ALL_VALID, stream_ref, mr));
+    }
+    if (types[c].id() == cudf::type_id::STRING) {
+      has_strings    = true;
+      str_offsets[c] = cudf::make_fixed_width_column(
+        cudf::data_type{cudf::type_id::INT32}, batch_rows + 1, cudf::mask_state::UNALLOCATED, stream_ref, mr);
+    } else {
+      fixed_cols[c] =
+        cudf::make_fixed_width_column(types[c], batch_rows, cudf::mask_state::UNALLOCATED, stream_ref, mr);
+    }
+  }
+
+  if (workspace.size() < total_ws_bytes) {
+    workspace.resize(total_ws_bytes, stream_ref);
+  }
+
+  // Step 3: construct one GPU unpacker per row group writing directly at advancing row_base offsets.
+  std::vector<std::vector<gpu_unpack::column_output>> per_rg_outputs(row_groups.size());
+  std::vector<std::unique_ptr<gpu_unpack::unpacker>> unpackers;
+  unpackers.reserve(row_groups.size());
+  std::vector<std::size_t> result_offsets;
+  result_offsets.reserve(row_groups.size());
+  std::size_t total_result_bytes = 0;
+  std::uint64_t row_base         = 0;
+
+  for (std::size_t i = 0; i < row_groups.size(); ++i) {
+    auto const& dir = row_groups[i]->directory;
+    auto& outputs   = per_rg_outputs[i];
+    outputs.resize(num_cols);
+    for (std::size_t c = 0; c < num_cols; ++c) {
+      auto& out            = outputs[c];
+      out.kind             = kinds[c];
+      out.row_base         = row_base;
+      out.null_mask        = any_nullable[c] ? static_cast<uint32_t*>(masks[c]->data()) : nullptr;
+      if (types[c].id() == cudf::type_id::STRING) {
+        out.continue_offsets = (i > 0) ? 1u : 0u;
+        out.offsets          = str_offsets[c]->mutable_view().head<int32_t>();
+      } else {
+        out.values = fixed_cols[c]->mutable_view().head<void>();
+      }
+    }
+    auto* ws_ptr    = static_cast<std::byte*>(workspace.data()) + ws_offsets[i];
+    auto const ws_sz = gpu_unpack::unpacker::workspace_bytes(dir);
+    unpackers.push_back(std::make_unique<gpu_unpack::unpacker>(dir, outputs, ws_ptr, ws_sz));
+    result_offsets.push_back(total_result_bytes);
+    total_result_bytes += align_up(unpackers.back()->results_bytes(), 16);
+    row_base += dir.surviving_rows;
+  }
+
+  // Step 4: enqueue decode kernels for the whole micro-batch, copy all tiny result blocks back once, and wait.
+  auto host_results_lease = pinned_staging_pool::shared().acquire(total_result_bytes);
+  scoped_cuda_event ev_dec_start;
+  scoped_cuda_event ev_dec_end;
+  CUDF_CUDA_TRY(cudaEventRecord(ev_dec_start.handle, unpack_stream));
+  for (std::size_t i = 0; i < unpackers.size(); ++i) {
+    unpackers[i]->enqueue_decode(unpack_stream);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(host_results_lease.data() + result_offsets[i],
+                                  unpackers[i]->device_results(),
+                                  unpackers[i]->results_bytes(),
+                                  cudaMemcpyDeviceToHost,
+                                  unpack_stream));
+  }
+  CUDF_CUDA_TRY(cudaEventRecord(ev_dec_end.handle, unpack_stream));
+  CUDF_CUDA_TRY(cudaEventSynchronize(ev_dec_end.handle));
+  if (timing != nullptr) {
+    CUDF_CUDA_TRY(cudaEventElapsedTime(&timing->decode_ms, ev_dec_start.handle, ev_dec_end.handle));
+  }
+
+  std::vector<std::uint64_t> null_counts(num_cols, 0);
+  std::vector<std::uint64_t> total_chars(num_cols, 0);
+  for (std::size_t i = 0; i < unpackers.size(); ++i) {
+    auto const parsed = unpackers[i]->parse_results(host_results_lease.data() + result_offsets[i]);
+    if (!parsed.ok()) {
+      throw std::runtime_error("Espresso GPU unpack failed (decode pass): " + parsed.message());
+    }
+    for (std::size_t c = 0; c < num_cols; ++c) {
+      null_counts[c] += parsed.columns[c].null_count;
+      if (types[c].id() == cudf::type_id::STRING) { total_chars[c] = parsed.columns[c].char_end; }
+    }
+  }
+
+  // Step 5: for string columns, allocate one character buffer for the entire micro-batch and copy/decompress on GPU.
+  std::vector<std::optional<char_data_buf>> str_chars(num_cols);
+  if (has_strings) {
+    for (std::size_t c = 0; c < num_cols; ++c) {
+      if (types[c].id() != cudf::type_id::STRING) continue;
+      if (total_chars[c] > static_cast<std::uint64_t>(std::numeric_limits<int32_t>::max())) {
+        throw std::invalid_argument("Espresso GPU unpack: micro-batch string bytes exceed 32-bit cuDF offsets");
+      }
+      str_chars[c].emplace(sirius::make_column_data_buffer(total_chars[c], stream_ref, mr));
+      auto* ptr    = reinterpret_cast<uint8_t*>(str_chars[c]->data());
+      for (auto& outputs : per_rg_outputs) {
+        outputs[c].chars          = ptr;
+        outputs[c].chars_capacity = total_chars[c];
+      }
+    }
+
+    scoped_cuda_event ev_str_start;
+    scoped_cuda_event ev_str_end;
+    CUDF_CUDA_TRY(cudaEventRecord(ev_str_start.handle, unpack_stream));
+    for (std::size_t i = 0; i < unpackers.size(); ++i) {
+      unpackers[i]->enqueue_string_characters(per_rg_outputs[i], unpack_stream);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(host_results_lease.data() + result_offsets[i],
+                                    unpackers[i]->device_results(),
+                                    unpackers[i]->results_bytes(),
+                                    cudaMemcpyDeviceToHost,
+                                    unpack_stream));
+    }
+    CUDF_CUDA_TRY(cudaEventRecord(ev_str_end.handle, unpack_stream));
+    CUDF_CUDA_TRY(cudaEventSynchronize(ev_str_end.handle));
+    if (timing != nullptr) {
+      CUDF_CUDA_TRY(cudaEventElapsedTime(&timing->strings_ms, ev_str_start.handle, ev_str_end.handle));
+    }
+
+    for (std::size_t i = 0; i < unpackers.size(); ++i) {
+      auto const parsed = unpackers[i]->parse_results(host_results_lease.data() + result_offsets[i]);
+      if (!parsed.ok()) {
+        throw std::runtime_error("Espresso GPU unpack failed (string characters pass): " + parsed.message());
+      }
+    }
+  }
+
+  // Step 6: assemble cuDF columns, dropping null masks when null_count == 0 for fast downstream GPU operators.
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.reserve(num_cols);
+  for (std::size_t c = 0; c < num_cols; ++c) {
+    auto const n_nulls = static_cast<cudf::size_type>(null_counts[c]);
+    auto mask = (n_nulls > 0 && masks[c].has_value())
+                  ? std::move(*masks[c])
+                  : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream_ref, mr);
+    if (types[c].id() == cudf::type_id::STRING) {
+      columns.push_back(cudf::make_strings_column(batch_rows,
+                                                  std::move(str_offsets[c]),
+                                                  sirius::strings_data_buffer(std::move(*str_chars[c])),
+                                                  n_nulls,
+                                                  std::move(mask)));
+    } else {
+      fixed_cols[c]->set_null_mask(std::move(mask), n_nulls);
+      columns.push_back(std::move(fixed_cols[c]));
+    }
+  }
+  return std::make_unique<cudf::table>(std::move(columns));
+}
+
+std::unique_ptr<cudf::table> concatenate_tables(std::vector<std::unique_ptr<cudf::table>>& tables,
+                                                std::span<cudf::data_type const> types,
+                                                ::cuda::stream_ref stream,
+                                                rmm::device_async_resource_ref mr,
+                                                float* concat_ms)
+{
+  if (concat_ms != nullptr) { *concat_ms = 0.0f; }
+  if (tables.empty()) { return make_empty_gpu_table(types, stream, mr); }
+  if (tables.size() == 1) { return std::move(tables.front()); }
+
+  // Join column by column and release each piece immediately to minimize peak VRAM.
+  std::vector<std::vector<std::unique_ptr<cudf::column>>> parts;
+  parts.reserve(tables.size());
+  for (auto& table : tables) {
+    parts.push_back(table->release());
+  }
+  tables.clear();
+
+  scoped_cuda_event ev_start;
+  scoped_cuda_event ev_end;
+  if (concat_ms != nullptr) { CUDF_CUDA_TRY(cudaEventRecord(ev_start.handle, stream.get())); }
+  std::vector<std::unique_ptr<cudf::column>> joined;
+  joined.reserve(types.size());
+  for (std::size_t c = 0; c < types.size(); ++c) {
+    std::vector<cudf::column_view> views;
+    views.reserve(parts.size());
+    for (auto const& cols : parts) {
+      views.push_back(cols[c]->view());
+    }
+    joined.push_back(cudf::concatenate(views, stream, mr));
+    for (auto& cols : parts) {
+      cols[c].reset();
+    }
+  }
+  if (concat_ms != nullptr) {
+    CUDF_CUDA_TRY(cudaEventRecord(ev_end.handle, stream.get()));
+    CUDF_CUDA_TRY(cudaEventSynchronize(ev_end.handle));
+    CUDF_CUDA_TRY(cudaEventElapsedTime(concat_ms, ev_start.handle, ev_end.handle));
+  }
+  return std::make_unique<cudf::table>(std::move(joined));
+}
+
+// ── GpuMicrobatchUnpacker ───────────────────────────────────────────────────────────────────────
+
+namespace {
+
+cudaStream_t create_non_blocking_stream()
+{
+  cudaStream_t stream = nullptr;
+  CUDF_CUDA_TRY(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  return stream;
+}
+
+}  // namespace
+
+GpuMicrobatchUnpacker::GpuMicrobatchUnpacker(rmm::device_async_resource_ref mr)
+  : _unpack_stream(create_non_blocking_stream()),
+    _workspace(0, ::cuda::stream_ref{_unpack_stream}, mr)
+{
+}
+
+GpuMicrobatchUnpacker::~GpuMicrobatchUnpacker()
+{
+  // Destroy `_workspace` before `_unpack_stream` via an explicit zero-size release on `_unpack_stream`.
+  _workspace.resize(0, ::cuda::stream_ref{_unpack_stream});
+  _workspace.shrink_to_fit(::cuda::stream_ref{_unpack_stream});
+  if (_unpack_stream != nullptr) {
+    cudaStreamSynchronize(_unpack_stream);
+    cudaStreamDestroy(_unpack_stream);
+  }
+}
+
+std::unique_ptr<cudf::table> GpuMicrobatchUnpacker::unpack_batch(
+  std::span<std::shared_ptr<slice_rt::GpuRowGroupResult> const> row_groups,
+  std::span<cudf::data_type const> types,
+  rmm::device_async_resource_ref mr,
+  gpu_batch_timing* timing)
+{
+  return gpu_row_groups_to_table(row_groups, types, _unpack_stream, mr, _workspace, timing);
+}
+
+std::unique_ptr<cudf::table> GpuMicrobatchUnpacker::handoff_and_join(
+  std::vector<std::unique_ptr<cudf::table>>& tables,
+  std::span<cudf::data_type const> types,
+  ::cuda::stream_ref task_stream,
+  rmm::device_async_resource_ref mr,
+  float* concat_ms) const
+{
+  // Order Sirius's `task_stream` after all micro-batch unpacks without stalling the host CPU.
+  cudaEvent_t handoff_ev = nullptr;
+  CUDF_CUDA_TRY(cudaEventCreateWithFlags(&handoff_ev, cudaEventDisableTiming));
+  CUDF_CUDA_TRY(cudaEventRecord(handoff_ev, _unpack_stream));
+  CUDF_CUDA_TRY(cudaStreamWaitEvent(task_stream.get(), handoff_ev, 0));
+  CUDF_CUDA_TRY(cudaEventDestroy(handoff_ev));
+  return concatenate_tables(tables, types, task_stream, mr, concat_ms);
 }
 
 std::unique_ptr<cudf::table> results_to_table(

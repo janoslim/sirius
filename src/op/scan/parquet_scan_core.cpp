@@ -443,7 +443,8 @@ class parquet_batch_coalescer : public batch_coalescer {
                           std::shared_ptr<sirius::op::sirius_dynamic_filter_set> dynamic_filters,
                           bool skips_by_key_range,
                           std::vector<sirius::logical_type> returned_types,
-                          bool read_ahead_hints = true)
+                          bool read_ahead_hints = true,
+                          split_listener listener   = {})
     : _cap(cap),
       _read_mode(read_mode),
       _source_kind(source_kind),
@@ -455,7 +456,8 @@ class parquet_batch_coalescer : public batch_coalescer {
       _dynamic_filters(std::move(dynamic_filters)),
       _skips_by_key_range(skips_by_key_range),
       _returned_types(std::move(returned_types)),
-      _read_ahead_hints(read_ahead_hints)
+      _read_ahead_hints(read_ahead_hints),
+      _listener(std::move(listener))
   {
   }
 
@@ -771,6 +773,12 @@ class parquet_batch_coalescer : public batch_coalescer {
     _contains_position_deletes    = false;
     _static_reader_filter_ready   = true;
     clear_retained();
+    // A replacement decoder that reads its own files may start reading this split now (Espresso prefetch). It is
+    // told whether a dynamic filter's key ranges can still rule out row groups of the split before it is decoded.
+    if (_listener) {
+      bool const key_ranges_may_prune = _skips_by_key_range && _dynamic_filters != nullptr;
+      _listener(*split, !key_ranges_may_prune && !split->requires_row_positions && !split->field_mapping);
+    }
     return split;
   }
 
@@ -790,6 +798,8 @@ class parquet_batch_coalescer : public batch_coalescer {
   /// False when a replacement decoder reads the files itself: its splits then name no bytes for
   /// read-ahead (parquet_scan_core::set_decoder_reads_files).
   const bool _read_ahead_hints;
+  /// Told about every emitted split (parquet_scan_core::set_split_listener); empty for official scans.
+  split_listener _listener;
   std::vector<uint8_t> _run_original_schema;
   std::string _run_arrow_schema;
 
@@ -1265,7 +1275,8 @@ std::unique_ptr<batch_coalescer> parquet_scan_core::create_batch_coalescer() con
                                                    _sirius_dynamic_filters,
                                                    _skips_by_key_range,
                                                    _info->returned_types,
-                                                   !_decoder_reads_files);
+                                                   !_decoder_reads_files,
+                                                   _split_listener);
 }
 
 //===----------------------------------------------------------------------===//
