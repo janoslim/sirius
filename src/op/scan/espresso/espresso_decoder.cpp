@@ -18,6 +18,7 @@
 
 #include "op/scan/espresso/espresso_decoder.hpp"
 
+#include "op/scan/espresso/espresso_qpu_telemetry.hpp"
 #include "op/scan/espresso/espresso_timeline.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 
@@ -145,6 +146,7 @@ decode_result GpuSplitDecoder::decode(prepared_split const& split,
                                       rmm::device_async_resource_ref mr) const
 {
   // Step 1: validate split column order and build card-interleaved requests.
+  std::uint64_t const decode_entry_ns = qpu_telemetry::enabled() ? qpu_telemetry::monotonic_now_ns() : 0u;
   verify_split_columns(split);
   auto requested = SplitRequestPlanner::build_interleaved(*_state, split.slices, row_groups_to_read(split));
   OverlapTimelineRecorder timeline(_state->label,
@@ -179,7 +181,13 @@ decode_result GpuSplitDecoder::decode(prepared_split const& split,
     options.allow_materialize     = false;
     options.gpu_landing           = true;
     sessions.push_back(_backend->open_session(std::move(requested.requests), options));
-    timeline.note_foreground_submit(OverlapTimelineRecorder::now_ns());
+    std::uint64_t const submit_ns = OverlapTimelineRecorder::now_ns();
+    timeline.note_foreground_submit(submit_ns);
+    if (decode_entry_ns != 0u && submit_ns > decode_entry_ns) {
+      qpu_telemetry::record_engine_interval(
+        slice_rt::EngineIntervalKind::HOST_RUNTIME_PLAN_INIT, "sirius_split_open:" + _state->label, decode_entry_ns,
+        submit_ns);
+    }
   }
 
   // Cancel all GPU-landing sessions promptly if Sirius aborts this split.
@@ -190,8 +198,9 @@ decode_result GpuSplitDecoder::decode(prepared_split const& split,
   });
 
   // Step 3: drain ready `GpuRowGroupResult`s in non-blocking micro-batches and unpack 100% on GPU.
-  GpuMicrobatchUnpacker unpacker(mr);
+  GpuMicrobatchUnpacker unpacker(task_stream, mr);
   std::vector<std::unique_ptr<cudf::table>> batch_tables;
+  std::uint64_t last_bar1_landed_ns = 0u;
   // Cap per-card held wave bytes in one micro-batch to half the receive ring so Stage 3 never stalls.
   std::uint64_t const max_held_per_card = std::max<std::uint64_t>(1, receive_bytes_per_card / 2);
 
@@ -199,6 +208,7 @@ decode_result GpuSplitDecoder::decode(prepared_split const& split,
                          std::vector<std::pair<std::size_t, std::shared_ptr<slice_rt::GpuRowGroupResult>>>& batch,
                          std::array<std::uint64_t, slice_rt::NUM_SMARTSSD_CARDS>& held_per_card) {
     std::uint64_t const recv_ns = OverlapTimelineRecorder::now_ns();
+    if (recv_ns > last_bar1_landed_ns) { last_bar1_landed_ns = recv_ns; }
     if (work.host) {
       // Pure-GPU mandate: 0-row pruned RGs carry no data; any non-empty host-unpacked RG is an explicit error.
       if (work.host->surviving_rows == 0) { return; }
@@ -263,6 +273,12 @@ decode_result GpuSplitDecoder::decode(prepared_split const& split,
       for (auto& [pos, rg] : batch) { ordered.push_back(std::move(rg)); }
 
       gpu_batch_timing timing{};
+      std::uint32_t const unpack_card_mask =
+        qpu_telemetry::note_gpu_unpack_begin(ordered, qpu_telemetry::monotonic_now_ns());
+      struct ScopedGpuUnpackEnd {
+        std::uint32_t mask;
+        ~ScopedGpuUnpackEnd() { qpu_telemetry::note_gpu_unpack_end(mask, qpu_telemetry::monotonic_now_ns()); }
+      } gpu_unpack_end_guard{unpack_card_mask};
       auto table = unpacker.unpack_batch(ordered, _state->column_types, mr, &timing);
       // `unpack_batch` synchronized `_unpack_stream`: drop `ordered` now to free GPU receive extents.
       std::size_t const unpacked_count = ordered.size();
@@ -280,6 +296,12 @@ decode_result GpuSplitDecoder::decode(prepared_split const& split,
   decoded.batch.table =
     owning_table_view{unpacker.handoff_and_join(batch_tables, _state->column_types, task_stream, mr, &gpu_concat_ms)};
   decoded.batch.state = _state->filters_exact_on_cards ? filter_state::ROW_FILTERED : filter_state::UNFILTERED;
+  if (qpu_telemetry::enabled()) {
+    qpu_telemetry::note_gpu_split_unpacked(_state->label,
+                                           reinterpret_cast<std::uintptr_t>(split.info.get()),
+                                           last_bar1_landed_ns,
+                                           qpu_telemetry::monotonic_now_ns());
+  }
   timeline.finish_and_emit(*_backend, sessions, static_cast<std::size_t>(decoded.batch.table.view().num_rows()),
                            gpu_concat_ms);
   return decoded;

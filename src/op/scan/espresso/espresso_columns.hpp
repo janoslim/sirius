@@ -156,29 +156,32 @@ struct gpu_batch_timing {
                                                               float* concat_ms = nullptr);
 
 /**
- * @brief Cohesive owner of the dedicated non-blocking `unpack_stream` and reusable GPU workspace (SRP).
+ * @brief Cohesive owner of the reusable GPU unpack workspace on the task's stream (SRP).
  *
- * Isolates all CUDA stream lifecycle, workspace reuse, micro-batch `gpu_unpack::unpacker` execution,
- * and `unpack_stream` -> `task_stream` event handoff away from `GpuSplitDecoder`.
+ * Isolates workspace reuse, micro-batch `gpu_unpack::unpacker` execution, and stream handoff/rebinding away from
+ * `GpuSplitDecoder`. Borrows `stream` (Sirius's per-task non-blocking `runtime_stream_pool` stream, which holds the
+ * task's `cucascade` reservation and outlives every returned `cudf::table`) so returned `rmm::device_buffer`s never
+ * reference a destroyed local stream in `cuMemFreeAsync`.
  */
 class GpuMicrobatchUnpacker {
  public:
-  explicit GpuMicrobatchUnpacker(rmm::device_async_resource_ref mr);
+  explicit GpuMicrobatchUnpacker(::cuda::stream_ref stream, rmm::device_async_resource_ref mr);
   GpuMicrobatchUnpacker(GpuMicrobatchUnpacker const&)            = delete;
   GpuMicrobatchUnpacker& operator=(GpuMicrobatchUnpacker const&) = delete;
   ~GpuMicrobatchUnpacker();
 
-  /// Dedicated non-blocking CUDA stream executing `gpu_unpack` kernels concurrently with Sirius operators.
-  [[nodiscard]] cudaStream_t unpack_stream() const noexcept { return _unpack_stream; }
+  /// Stream executing `gpu_unpack` kernels (typically the caller's per-task `task_stream`).
+  [[nodiscard]] cudaStream_t unpack_stream() const noexcept { return _stream.get(); }
 
-  /// Unpack one coalesced micro-batch of GPU-landed row groups directly in VRAM and sync `_unpack_stream`.
+  /// Unpack one coalesced micro-batch of GPU-landed row groups directly in VRAM and sync `_stream`.
   [[nodiscard]] std::unique_ptr<cudf::table> unpack_batch(
     std::span<std::shared_ptr<slice_rt::GpuRowGroupResult> const> row_groups,
     std::span<cudf::data_type const> types,
     rmm::device_async_resource_ref mr,
     gpu_batch_timing* timing = nullptr);
 
-  /// Synchronize @p task_stream with `_unpack_stream` via a CUDA event and join micro-batch tables.
+  /// Hand off unpacked micro-batch tables to @p task_stream (re-pointing streams via `set_stream` when
+  /// `task_stream != _stream`) and join them into one cuDF table.
   [[nodiscard]] std::unique_ptr<cudf::table> handoff_and_join(std::vector<std::unique_ptr<cudf::table>>& tables,
                                                               std::span<cudf::data_type const> types,
                                                               ::cuda::stream_ref task_stream,
@@ -186,7 +189,7 @@ class GpuMicrobatchUnpacker {
                                                               float* concat_ms = nullptr) const;
 
  private:
-  cudaStream_t _unpack_stream = nullptr;
+  ::cuda::stream_ref _stream;
   rmm::device_buffer _workspace;
 };
 

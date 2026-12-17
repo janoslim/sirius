@@ -682,30 +682,51 @@ std::unique_ptr<cudf::table> concatenate_tables(std::vector<std::unique_ptr<cudf
 
 namespace {
 
-cudaStream_t create_non_blocking_stream()
+/// Recursively rebind every `rmm::device_buffer` of `col` (`data`, `null_mask`, and child columns such as
+/// `STRING` offsets) to `target_stream` so downstream asynchronous frees never target an unrelated stream.
+std::unique_ptr<cudf::column> rebind_column_stream(std::unique_ptr<cudf::column> col, ::cuda::stream_ref target_stream)
 {
-  cudaStream_t stream = nullptr;
-  CUDF_CUDA_TRY(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-  return stream;
+  if (!col) { return col; }
+  auto const type = col->type();
+  auto const size = col->size();
+  auto const nc   = col->null_count();
+  auto contents   = col->release();
+  if (contents.data) { contents.data->set_stream(target_stream); }
+  auto null_mask = contents.null_mask ? std::move(*contents.null_mask)
+                                      : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED);
+  null_mask.set_stream(target_stream);
+  std::vector<std::unique_ptr<cudf::column>> children;
+  children.reserve(contents.children.size());
+  for (auto& ch : contents.children) {
+    children.push_back(rebind_column_stream(std::move(ch), target_stream));
+  }
+  return std::make_unique<cudf::column>(
+    type, size, std::move(*contents.data), std::move(null_mask), nc, std::move(children));
+}
+
+std::unique_ptr<cudf::table> rebind_table_stream(std::unique_ptr<cudf::table> table, ::cuda::stream_ref target_stream)
+{
+  if (!table) { return table; }
+  auto cols = table->release();
+  for (auto& col : cols) {
+    col = rebind_column_stream(std::move(col), target_stream);
+  }
+  return std::make_unique<cudf::table>(std::move(cols));
 }
 
 }  // namespace
 
-GpuMicrobatchUnpacker::GpuMicrobatchUnpacker(rmm::device_async_resource_ref mr)
-  : _unpack_stream(create_non_blocking_stream()),
-    _workspace(0, ::cuda::stream_ref{_unpack_stream}, mr)
+GpuMicrobatchUnpacker::GpuMicrobatchUnpacker(::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  : _stream(stream),
+    _workspace(0, _stream, mr)
 {
 }
 
 GpuMicrobatchUnpacker::~GpuMicrobatchUnpacker()
 {
-  // Destroy `_workspace` before `_unpack_stream` via an explicit zero-size release on `_unpack_stream`.
-  _workspace.resize(0, ::cuda::stream_ref{_unpack_stream});
-  _workspace.shrink_to_fit(::cuda::stream_ref{_unpack_stream});
-  if (_unpack_stream != nullptr) {
-    cudaStreamSynchronize(_unpack_stream);
-    cudaStreamDestroy(_unpack_stream);
-  }
+  // Release workspace capacity back to `mr` on the borrowed stream without destroying the stream itself.
+  _workspace.resize(0, _stream);
+  _workspace.shrink_to_fit(_stream);
 }
 
 std::unique_ptr<cudf::table> GpuMicrobatchUnpacker::unpack_batch(
@@ -714,7 +735,7 @@ std::unique_ptr<cudf::table> GpuMicrobatchUnpacker::unpack_batch(
   rmm::device_async_resource_ref mr,
   gpu_batch_timing* timing)
 {
-  return gpu_row_groups_to_table(row_groups, types, _unpack_stream, mr, _workspace, timing);
+  return gpu_row_groups_to_table(row_groups, types, _stream.get(), mr, _workspace, timing);
 }
 
 std::unique_ptr<cudf::table> GpuMicrobatchUnpacker::handoff_and_join(
@@ -724,12 +745,18 @@ std::unique_ptr<cudf::table> GpuMicrobatchUnpacker::handoff_and_join(
   rmm::device_async_resource_ref mr,
   float* concat_ms) const
 {
-  // Order Sirius's `task_stream` after all micro-batch unpacks without stalling the host CPU.
-  cudaEvent_t handoff_ev = nullptr;
-  CUDF_CUDA_TRY(cudaEventCreateWithFlags(&handoff_ev, cudaEventDisableTiming));
-  CUDF_CUDA_TRY(cudaEventRecord(handoff_ev, _unpack_stream));
-  CUDF_CUDA_TRY(cudaStreamWaitEvent(task_stream.get(), handoff_ev, 0));
-  CUDF_CUDA_TRY(cudaEventDestroy(handoff_ev));
+  if (task_stream.get() != _stream.get()) {
+    // Order `task_stream` after `_stream` and rebind every piece to `task_stream` before concatenation or return so
+    // both `tables.size() == 1` zero-copy returns and `tables.size() > 1` intermediate frees run on `task_stream`.
+    cudaEvent_t handoff_ev = nullptr;
+    CUDF_CUDA_TRY(cudaEventCreateWithFlags(&handoff_ev, cudaEventDisableTiming));
+    CUDF_CUDA_TRY(cudaEventRecord(handoff_ev, _stream.get()));
+    CUDF_CUDA_TRY(cudaStreamWaitEvent(task_stream.get(), handoff_ev, 0));
+    CUDF_CUDA_TRY(cudaEventDestroy(handoff_ev));
+    for (auto& tbl : tables) {
+      tbl = rebind_table_stream(std::move(tbl), task_stream);
+    }
+  }
   return concatenate_tables(tables, types, task_stream, mr, concat_ms);
 }
 

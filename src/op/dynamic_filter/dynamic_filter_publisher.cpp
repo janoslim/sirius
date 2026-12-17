@@ -28,6 +28,7 @@
 #include "op/dynamic_filter/dynamic_filter_source_policy.hpp"
 #include "op/dynamic_filter/dynamic_filter_stats.hpp"
 #include "op/dynamic_filter/sirius_dynamic_filter.hpp"
+#include "op/scan/espresso/espresso_qpu_telemetry.hpp"
 #include "telemetry/nvtx.hpp"
 
 #include <cudf/aggregation.hpp>
@@ -940,7 +941,17 @@ void dynamic_filter_publication_session::publish_if_final(
     ++operation.active_operations;
     active.claimed = true;
   }
+  std::uint64_t const pub_start_ns =
+    scan::espresso_scan::qpu_telemetry::enabled() ? scan::espresso_scan::qpu_telemetry::monotonic_now_ns() : 0u;
   operation.publish(task_space, stream);
+  if (pub_start_ns != 0u) {
+    scan::espresso_scan::qpu_telemetry::record_stream_interval_on_done(
+      stream, ::espresso::slice_rt::EngineIntervalKind::QPU_RELATIONAL_OPERATOR, "dynamic_filter_publish",
+      pub_start_ns);
+    scan::espresso_scan::qpu_telemetry::record_stream_interval_on_done(
+      stream, ::espresso::slice_rt::EngineIntervalKind::DYNAMIC_JOIN_FILTER_READY, "sirius_dynamic_filter",
+      pub_start_ns);
+  }
 }
 
 void dynamic_filter_publication_session::observe_whole_build(

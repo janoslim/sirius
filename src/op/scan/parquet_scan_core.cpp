@@ -20,6 +20,7 @@
 #include "cudf/cudf_utils.hpp"
 #include "io/bulk_read.hpp"
 #include "io/path_utils.hpp"
+#include "op/scan/espresso/espresso_qpu_telemetry.hpp"
 #include "op/scan/gpu_ingestible_types.hpp"
 #include "op/scan/owning_table_view.hpp"
 #include "transparent/replay_admission.hpp"
@@ -2868,10 +2869,23 @@ filtered_table parquet_scan_core::materialize_metadata_to_table(
   inputs.validation          = (_decode_override || physical.requires_row_positions)
                                  ? validation_policy::qualified_lineage
                                  : validation_policy::legacy_iceberg;
-  auto mr                    = rmm::device_async_resource_ref(space.get_default_allocator());
-  auto result                = _decode_override
-                                 ? materialize_shared(prepared, inputs, _decode_override, space, stream, mr)
-                                 : _default_reader->materialize(prepared, inputs, space, stream, mr);
+  auto mr     = rmm::device_async_resource_ref(space.get_default_allocator());
+  auto result = [&] {
+    if (_decode_override) {
+      return materialize_shared(prepared, inputs, _decode_override, space, stream, mr);
+    }
+    std::uint64_t const stock_start_ns =
+      espresso_scan::qpu_telemetry::enabled() ? espresso_scan::qpu_telemetry::monotonic_now_ns() : 0u;
+    auto stock_result = _default_reader->materialize(prepared, inputs, space, stream, mr);
+    if (stock_start_ns != 0u) {
+      std::string stock_label = physical.rg_slices.empty() ? std::string("cudf_parquet")
+                                                           : physical.rg_slices.front().file_path;
+      espresso_scan::qpu_telemetry::record_stream_interval_on_done(
+        stream, ::espresso::slice_rt::EngineIntervalKind::STOCK_PARQUET_READER_SCAN, std::move(stock_label),
+        stock_start_ns);
+    }
+    return stock_result;
+  }();
   result.batch.attempt       = prepared.attempt;
   result.batch.logical_input = prepared.logical_input;
   if (_decode_override)

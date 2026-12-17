@@ -77,6 +77,7 @@ target_sources(
           "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_decoder.cpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_gpu_receive.cpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_prefetcher.cpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_qpu_telemetry.cpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_scan.cpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/op/scan/espresso/espresso_timeline.cpp"
           "${_espresso_lowering_dir}/table_filter_lowering.cpp")

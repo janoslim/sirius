@@ -24,6 +24,7 @@
 #include "memory/defragmenter_oom_policy.hpp"
 #include "memory/device_transfer.hpp"
 #include "memory/size_arithmetic.hpp"
+#include "op/scan/espresso/espresso_qpu_telemetry.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
@@ -580,6 +581,11 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
         if (auto completion = get_completion_handler())
           scan_input->execution.stop = completion->execution_stop_token();
       }
+      bool const is_scan_op = dynamic_cast<op::scan::sirius_gpu_scan_operator const*>(&op) != nullptr;
+      std::uint64_t const op_start_ns =
+        (!is_scan_op && op::scan::espresso_scan::qpu_telemetry::enabled())
+          ? op::scan::espresso_scan::qpu_telemetry::monotonic_now_ns()
+          : 0u;
       operator_input_output_data = run_one_operator(
         op,
         *operator_input_output_data,
@@ -590,6 +596,10 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
         operators.size(),
         _allocator,
         _global_state->cast<gpu_pipeline_task_global_state>().get_host_staging_space());
+      if (op_start_ns != 0u) {
+        op::scan::espresso_scan::qpu_telemetry::record_stream_interval_on_done(
+          stream, ::espresso::slice_rt::EngineIntervalKind::QPU_RELATIONAL_OPERATOR, op.get_name(), op_start_ns);
+      }
     } catch (const rmm::out_of_memory& oom) {
       auto peak_bytes = _allocator ? _allocator->get_peak_allocated_bytes(stream) : 0;
       // Subtract the peak allocated bytes to the input data to get the peak allocated bytes for the
@@ -717,11 +727,22 @@ void gpu_pipeline_task::publish_output(op::operator_data& output_data,
                                   sink_operators->get_operator_id());
     nvtx_scoped_range nvtx_range{nvtx_label.c_str()};
     auto const sink_start = std::chrono::high_resolution_clock::now();
+    std::uint64_t const qpu_sink_start_ns =
+      op::scan::espresso_scan::qpu_telemetry::enabled()
+        ? op::scan::espresso_scan::qpu_telemetry::monotonic_now_ns()
+        : 0u;
     auto completion       = get_completion_handler();
     const bool observe_publication =
       completion && completion->injections && completion->injections->hold_footer_index &&
       (materialized ? *materialized : output_data).get_estimated_size_in_bytes() > 0;
     sink_operators.get()->sink(materialized ? *materialized : output_data, stream);
+    if (qpu_sink_start_ns != 0u) {
+      op::scan::espresso_scan::qpu_telemetry::record_stream_interval_on_done(
+        stream,
+        ::espresso::slice_rt::EngineIntervalKind::QPU_RELATIONAL_OPERATOR,
+        sink_operators->get_name() + ":sink",
+        qpu_sink_start_ns);
+    }
     if (observe_publication) completion->record_publication_for_testing();
     auto const sink_end = std::chrono::high_resolution_clock::now();
     auto const sink_duration =
@@ -969,7 +990,12 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
     }
 
     stream.sync();
+    if (op::scan::espresso_scan::qpu_telemetry::enabled()) {
+      op::scan::espresso_scan::qpu_telemetry::complete_pending_gpu_splits_after_stream_sync(
+        op::scan::espresso_scan::qpu_telemetry::monotonic_now_ns());
+    }
   } catch (...) {
+    op::scan::espresso_scan::qpu_telemetry::clear_pending_gpu_splits();
     // output_data and materialized were declared outside this try, so they remain alive until
     // every sink/finalization enqueue on the task stream has quiesced.
     synchronize_after_exception(stream, pipeline);

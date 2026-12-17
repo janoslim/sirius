@@ -31,6 +31,7 @@
 #include "op/scan/espresso/espresso_columns.hpp"
 #include "op/scan/espresso/espresso_decoder.hpp"
 #include "op/scan/espresso/espresso_gpu_receive.hpp"
+#include "op/scan/espresso/espresso_qpu_telemetry.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 
 #include <config/env_flags.hpp>
@@ -80,9 +81,25 @@ bool on_smartssd_mount(std::string_view path) { return path.starts_with(slice_rt
 std::string install_decoder(parquet_gpu_ingestible& ingestible)
 {
   if (!enabled()) { return k_off_reason; }
+  std::uint64_t const install_start_ns = qpu_telemetry::enabled() ? qpu_telemetry::monotonic_now_ns() : 0u;
+  struct InstallPlanGuard {
+    std::uint64_t start_ns;
+    std::string const* label_ptr = nullptr;
+    ~InstallPlanGuard()
+    {
+      if (start_ns != 0u && qpu_telemetry::enabled()) {
+        qpu_telemetry::record_engine_interval(
+          slice_rt::EngineIntervalKind::HOST_RUNTIME_PLAN_INIT,
+          "sirius_install_decoder:" + (label_ptr ? *label_ptr : std::string("unknown")),
+          start_ns,
+          qpu_telemetry::monotonic_now_ns());
+      }
+    }
+  } install_plan_guard{install_start_ns, nullptr};
   auto const& info = dynamic_cast<parquet_ingestible_table_info const&>(ingestible.table_info());
   auto const& plan = ingestible.plan();
   auto const label = table_label(info.resolved_file_paths);
+  install_plan_guard.label_ptr = &label;
   GpuScanAdmissionPolicy const policy;
 
   // Step 1: validate scan structure and match Parquet footers against Sirius's bound schema.

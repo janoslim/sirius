@@ -31,6 +31,7 @@
 //
 // Run: sirius_unittest "[espresso]" (needs one GPU).
 
+#include "cudf/column_data_buffer.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/scan/espresso/espresso_admission.hpp"
 #include "op/scan/espresso/espresso_columns.hpp"
@@ -38,6 +39,7 @@
 #include "op/scan/espresso/espresso_gpu_receive.hpp"
 #include "op/scan/espresso/espresso_interfaces.hpp"
 #include "op/scan/espresso/espresso_prefetcher.hpp"
+#include "op/scan/espresso/espresso_qpu_telemetry.hpp"
 #include "op/scan/espresso/espresso_scan.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "op/scan/parquet_scan_core.hpp"
@@ -60,6 +62,7 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
 #include <catch.hpp>
@@ -1180,4 +1183,55 @@ TEST_CASE("GpuSplitDecoder coalesces micro-batches, releases keepalives promptly
   bad_items.push_back(std::move(bad_host));
   backend->scripted_cursors.push_back(std::make_shared<FakeGpuRowGroupCursor>(std::move(bad_items)));
   CHECK_THROWS_AS(decoder.decode(split, sref, mr), std::runtime_error);
+}
+
+TEST_CASE("GpuMicrobatchUnpacker single-microbatch table outlives unpacker on cuda_async_memory_resource",
+          "[espresso]")
+{
+  // Regression for job 5088: destroying a single-microbatch (`tables.size() == 1`) table after
+  // `GpuMicrobatchUnpacker` exits scope must never invoke `cuMemFreeAsync` on a destroyed stream.
+  rmm::mr::cuda_async_memory_resource async_mr;
+  rmm::device_async_resource_ref mr{async_mr};
+  rmm::cuda_stream task_stream{rmm::cuda_stream::flags::non_blocking};
+  ::cuda::stream_ref task_ref{task_stream.value()};
+
+  std::vector<cudf::data_type> const types = {cudf::data_type{cudf::type_id::INT64},
+                                              cudf::data_type{cudf::type_id::STRING}};
+  std::unique_ptr<cudf::table> out_table;
+  {
+    // Allocate a 1-microbatch table on a short-lived secondary stream and hand it off to `task_stream`;
+    // destroy BOTH the secondary stream and `GpuMicrobatchUnpacker` before `out_table` is freed.
+    rmm::cuda_stream temp_stream{rmm::cuda_stream::flags::non_blocking};
+    ::cuda::stream_ref temp_ref{temp_stream.value()};
+    es::GpuMicrobatchUnpacker unpacker(temp_ref, mr);
+
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(cudf::make_fixed_width_column(
+      types[0], 64, cudf::mask_state::ALL_VALID, temp_ref, mr));
+    auto offsets = cudf::make_fixed_width_column(
+      cudf::data_type{cudf::type_id::INT32}, 65, cudf::mask_state::UNALLOCATED, temp_ref, mr);
+    CUDF_CUDA_TRY(cudaMemsetAsync(offsets->mutable_view().head<int32_t>(), 0, 65 * sizeof(int32_t), temp_stream.value()));
+    auto chars = sirius::make_column_data_buffer(0, temp_ref, mr);
+    auto empty_mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, temp_ref, mr);
+    cols.push_back(cudf::make_strings_column(
+      64, std::move(offsets), sirius::strings_data_buffer(std::move(chars)), 0, std::move(empty_mask)));
+
+    std::vector<std::unique_ptr<cudf::table>> pieces;
+    pieces.push_back(std::make_unique<cudf::table>(std::move(cols)));
+    out_table = unpacker.handoff_and_join(pieces, types, task_ref, mr);
+    temp_stream.synchronize();
+  }
+  REQUIRE(out_table != nullptr);
+  REQUIRE(out_table->num_rows() == 64);
+  // Destroy `out_table` after `temp_stream` and `unpacker` are gone: `cuMemFreeAsync` must target `task_stream`.
+  out_table.reset();
+  task_stream.synchronize();
+
+  // Check QPU gap telemetry timestamp helpers preserve monotonic ordering even when disabled in card-free mode.
+  std::uint64_t const t0 = es::qpu_telemetry::monotonic_now_ns();
+  es::qpu_telemetry::note_gpu_split_unpacked("unit_test_scan", 1u, t0, t0);
+  std::uint64_t const t1 = es::qpu_telemetry::monotonic_now_ns();
+  CHECK(t1 >= t0);
+  es::qpu_telemetry::complete_pending_gpu_splits_after_stream_sync(t1);
+  es::qpu_telemetry::clear_pending_gpu_splits();
 }

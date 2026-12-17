@@ -23,6 +23,7 @@
 #include "downgrade/downgrade_executor.hpp"
 #include "exec/leased_callable.hpp"
 #include "log/logging.hpp"
+#include "op/scan/espresso/espresso_qpu_telemetry.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "pipeline/completion_handler.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
@@ -228,6 +229,22 @@ void gpu_pipeline_executor::process_task(
     // common case and raises nothing.
     auto reservation = _memory_space->make_reservation_or_null(bytes_needs);
     exec::query_lifecycle_registry::memory_wait_guard memory_wait_activity;
+    std::uint64_t const mem_wait_start_ns =
+      (!reservation || reservation->size() < bytes_needs) &&
+          op::scan::espresso_scan::qpu_telemetry::enabled()
+        ? op::scan::espresso_scan::qpu_telemetry::monotonic_now_ns()
+        : 0u;
+    struct ScopedMemWaitRecord {
+      std::uint64_t start_ns;
+      ~ScopedMemWaitRecord()
+      {
+        if (start_ns != 0u && op::scan::espresso_scan::qpu_telemetry::enabled()) {
+          op::scan::espresso_scan::qpu_telemetry::record_engine_interval(
+            ::espresso::slice_rt::EngineIntervalKind::QPU_RELATIONAL_OPERATOR, "gpu_memory_reservation_wait",
+            start_ns, op::scan::espresso_scan::qpu_telemetry::monotonic_now_ns());
+        }
+      }
+    } mem_wait_record{mem_wait_start_ns};
     if (!reservation || reservation->size() < bytes_needs) {
       memory_wait_activity =
         _query_lifecycle.begin_memory_wait(pipe ? pipe->get_query_id() : make_query_id(0));

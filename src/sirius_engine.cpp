@@ -22,6 +22,7 @@
 #include "duckdb/parallel/thread_context.hpp"
 #include "expression_evaluator/query_caches.hpp"
 #include "log/logging.hpp"
+#include "op/scan/espresso/espresso_qpu_telemetry.hpp"
 #include "op/scan/gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_cte.hpp"
@@ -249,6 +250,8 @@ void sirius_engine::initialize(duckdb::unique_ptr<op::sirius_physical_operator> 
 void sirius_engine::execute()
 {
   nvtx_scoped_range nvtx_range{"sirius::query"};
+  op::scan::espresso_scan::qpu_telemetry::ScopedQueryTelemetry qpu_gap_scope(
+    std::format("sirius_q{}", query_id_));
   query_handle_.executing();
 
   // Quent mints its own UUID for the query and its Init struct takes no caller-supplied id, so
