@@ -109,7 +109,12 @@ set(SIRIUS_LINK_LIBRARIES
     absl::any_invocable
     ${SIRIUS_PLAN_BUILDER_LIBRARIES}
     # NVML: the NIXL fabric checks peer access between GPUs other processes own.
-    CUDA::nvml)
+    CUDA::nvml
+    # The SmartSSD cards (src/flowcsd/CMakeLists.txt).
+    ${FLOWCSD_XRT_COREUTIL}
+    ${FLOWCSD_TUTTI_NVM}
+    ${FLOWCSD_UUID}
+    CUDA::cuda_driver)
 if(SIRIUS_ENABLE_MELD_UNITS)
   list(
     APPEND
@@ -239,7 +244,8 @@ set_target_properties(
              EXPORT_NAME sirius
              VERSION "${PROJECT_VERSION}"
              SOVERSION 0
-             INSTALL_RPATH "$ORIGIN"
+             INSTALL_RPATH
+             "$ORIGIN;${FLOWCSD_XRT_DIR}/lib;${FLOWCSD_TUTTI_LIBNVM_DIR}"
              INSTALL_REMOVE_ENVIRONMENT_RPATH ON)
 # mold localizes GNU_UNIQUE symbols under --exclude-libs (rmm#826).
 if(CMAKE_LINKER_TYPE STREQUAL "MOLD")

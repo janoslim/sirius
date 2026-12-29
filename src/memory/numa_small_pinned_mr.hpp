@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "flowcsd/espresso_settings.hpp"
+#include "memory/retained_pinned_blocks.hpp"
 #include "memory/topology_index.hpp"
 
 #include <cuda/memory_resource>
@@ -87,6 +89,7 @@ class numa_small_pinned_mr {
                  std::size_t bytes,
                  std::size_t alignment = alignof(std::max_align_t))
   {
+    if (keeps(bytes)) { return retained_.allocate(bytes); }
     auto& pool     = pool_for_current_device();
     int const node = node_for_current_device();
     void* ptr      = pool.allocate(stream, bytes, alignment);
@@ -109,6 +112,7 @@ class numa_small_pinned_mr {
                   std::size_t bytes,
                   std::size_t alignment = alignof(std::max_align_t)) noexcept
   {
+    if (ptr != nullptr && keeps(bytes)) { return retained_.deallocate(stream, ptr, bytes); }
     int node = -1;
     {
       std::lock_guard<std::mutex> lock(map_mutex_);
@@ -145,6 +149,10 @@ class numa_small_pinned_mr {
     deallocate(::cuda::stream_ref{cudaStreamPerThread}, ptr, bytes, alignment);
   }
 
+  /// Give large blocks back that were kept because of the SmartSSD cards. No scan of the cards may
+  /// be open meanwhile.
+  void release_unused() noexcept { retained_.release_unused(); }
+
   bool operator==(numa_small_pinned_mr const& other) const noexcept { return this == &other; }
 
   friend void get_property(numa_small_pinned_mr const&, ::cuda::mr::device_accessible) noexcept {}
@@ -169,6 +177,15 @@ class numa_small_pinned_mr {
     return *it->second;
   }
 
+  /// The pools give blocks larger than a slab back to the driver at once, which must not happen
+  /// while a scan of the SmartSSD cards is open.
+  bool keeps(std::size_t bytes) const noexcept
+  {
+    return cards_on_ && bytes > cucascade::memory::small_pinned_host_memory_resource::MAX_SLAB_SIZE;
+  }
+
+  bool const cards_on_ = flowcsd::espresso_v1222_enabled();
+  retained_pinned_blocks retained_;
   std::unordered_map<int, std::unique_ptr<cucascade::memory::small_pinned_host_memory_resource>>
     pools_;
   std::shared_ptr<const topology_index> topology_;

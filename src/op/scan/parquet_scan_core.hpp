@@ -18,6 +18,7 @@
 #include "op/scan/parquet_scan_types.hpp"
 #include "op/scan/shared_materializer.hpp"
 namespace sirius::op::scan {
+class espresso_split_reader;
 class parquet_scan_core {
  public:
   using metadata_scan_task_t = gpu_ingestible::metadata_scan_task_t;
@@ -153,6 +154,9 @@ class parquet_scan_core {
   std::shared_ptr<duckdb::Expression> _duckdb_filter_expression;
   std::unordered_map<duckdb::column_t, sirius::logical_type> _virtual_types;
   bool _has_virtual_filter = false;
+
+  /// Reads the splits with the SmartSSD cards. Null unless ESPRESSO_V1222_RUNTIME=1.
+  std::unique_ptr<espresso_split_reader> _espresso_reader;
 
   // This scan's pushed-down filter digested once at bind — what filter_analysis()
   // advertises. Empty when the scan has no pushed-down filter.

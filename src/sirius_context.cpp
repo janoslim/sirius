@@ -36,6 +36,8 @@
 #include "exchange/worker_control.hpp"
 #include "exec/stream_bind_catalog.hpp"
 #include "exec/thread_util.hpp"
+#include "flowcsd/espresso_scan_service.hpp"
+#include "flowcsd/espresso_settings.hpp"
 #include "helper/transaction_utils.hpp"
 #include "log/duckdb_sink.hpp"
 #include "log/logging.hpp"
@@ -663,6 +665,10 @@ std::size_t SiriusContext::run_mandatory_cleanup(sirius::query_id_t query_id,
   // Finish physical retirement, then retain checkpoint keys if a reader failed to close.
   if (completion) completion->throw_if_preparation_cleanup_failed();
   auto const keys_released = release_query_state(query_id, inject_failure);
+  if (espresso_scan_service_ && small_pinned_allocator_) {
+    espresso_scan_service_->run_if_no_scan_is_open(
+      [this] { small_pinned_allocator_->release_unused(); });
+  }
   sirius::log::log_noexcept([&] { log_pool_stats(end_tag); });
   return keys_released;
 }
@@ -1156,6 +1162,9 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
     }
   } rollback{this};
 
+  // Checked first: a wrong setting must stop the start before anything is opened.
+  auto const espresso_settings = sirius::flowcsd::EspressoSettings::from_environment();
+
   auto quent_context = sirius::telemetry::make_quent_context(config.get_telemetry_config());
   cucascade::memory::topology_discovery discovery;
   if (!discovery.discover(cucascade::memory::NetworkDeviceVerification::EXISTS_ACTIVE_IP,
@@ -1413,6 +1422,22 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   // caches are deliberately outside this binding's scope.
   rebind_fs_cache_on_host_executors();
 
+  // Open the SmartSSD cards (ESPRESSO_V1222_RUNTIME=1) here, so this start-up work stays out of the
+  // query time and every worker started below finds the scan dispatcher registered.
+  if (espresso_settings) {
+    auto const gpu_spaces =
+      memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+    if (gpu_spaces.size() != 1) {
+      throw std::runtime_error(
+        "SiriusContext: ESPRESSO_V1222_RUNTIME=1 needs exactly one GPU (topology.num_gpus: 1), "
+        "because the cards write into the memory of one GPU");
+    }
+    rmm::cuda_set_device_raii device_guard{
+      rmm::cuda_device_id{gpu_spaces.front()->get_device_id()}};
+    espresso_scan_service_ =
+      std::make_unique<sirius::flowcsd::EspressoScanService>(*espresso_settings);
+  }
+
   // Start everything -- downgrade executors deferred until now
   for (auto& executor : downgrade_executors_) {
     executor->start();
@@ -1551,6 +1576,10 @@ void SiriusContext::release_resources() noexcept
   task_creator_.reset();
   downgrade_executors_.clear();
   scan_manager_.reset();
+
+  // Close the SmartSSD cards: no worker can start a scan any more, the device is idle, and the
+  // memory manager whose resources the scans used is still alive.
+  espresso_scan_service_.reset();
 
   // Release indexes and reservations while the memory manager is still alive.
   // Shutdown keeps the existing release order even if completion was unconfirmed.

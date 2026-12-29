@@ -804,6 +804,7 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
   const auto* requested_memory_space =
     reservation != nullptr ? &reservation->get_memory_space() : nullptr;
   auto* allocator = reservation->get_memory_resource_of<cucascade::memory::Tier::GPU>();
+  memory::running_task_stream const running{stream};
   allocator->attach_reservation_to_tracker(
     stream, std::move(reservation), nullptr, std::make_unique<memory::defragmenter_oom_policy>());
   absl::Cleanup source_closer = [this, allocator, stream]() {

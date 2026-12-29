@@ -43,5 +43,23 @@ struct defragmenter_oom_policy final : public cucascade::memory::oom_handling_po
                       RetryFunc retry_function) override;
 };
 
+/**
+ * @brief Marks a stream as the stream of a running task while the object lives.
+ *
+ * The recovery above waits until freed memory is back in the pool. It waits for the whole GPU,
+ * except while SmartSSD cards are in use: their scans keep a GPU kernel running, so the recovery
+ * then waits for the streams of all running tasks instead.
+ */
+class running_task_stream {
+ public:
+  explicit running_task_stream(::cuda::stream_ref stream);
+  ~running_task_stream();
+  running_task_stream(running_task_stream const&)            = delete;
+  running_task_stream& operator=(running_task_stream const&) = delete;
+
+ private:
+  ::cuda::stream_ref _stream;
+};
+
 }  // namespace memory
 }  // namespace sirius

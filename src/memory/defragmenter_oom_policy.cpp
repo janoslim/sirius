@@ -18,10 +18,16 @@
 #include "memory/defragmenter_oom_policy.hpp"
 
 #include "cuda_runtime_api.h"
+#include "flowcsd/espresso_settings.hpp"
+#include "log/logging.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cucascade/memory/error.hpp>
+
+#include <algorithm>
+#include <mutex>
+#include <vector>
 
 namespace sirius {
 namespace memory {
@@ -53,6 +59,28 @@ bool is_pool_fragmented(cudaMemPool_t pool, std::size_t bytes)
 
   // There is at least `10 X bytes` worth of reserved-but-unused (fragmented) memory.
   return reserved > used && (reserved - used) >= 10 * bytes;
+}
+
+std::mutex running_task_streams_mutex;
+std::vector<cudaStream_t> running_task_streams;
+
+/// Wait until the memory that running tasks have freed is back in the pool.
+void wait_for_frees(::cuda::stream_ref stream)
+{
+  if (!flowcsd::espresso_v1222_enabled()) {
+    cudaDeviceSynchronize();
+    return;
+  }
+  // While a SmartSSD card scan is open, a GPU kernel runs for the cards. Waiting for the whole
+  // device would wait for the end of the scan, which may itself need the memory asked for here.
+  auto const streams = [] {
+    std::lock_guard lock(running_task_streams_mutex);
+    return running_task_streams;
+  }();
+  for (auto const task_stream : streams) {
+    cudaStreamSynchronize(task_stream);
+  }
+  cudaStreamSynchronize(stream.get());
 }
 
 }  // namespace
@@ -89,14 +117,29 @@ void* defragmenter_oom_policy::do_handle_oom(std::size_t bytes,
   // Release all free, fragmented blocks back to the driver so it can reassemble
   // them into larger contiguous regions for the retry.
   cudaMemPoolTrimTo(oom_ex->pool_handle, /*minBytesToKeep=*/0);
-  cudaDeviceSynchronize();  // Ensure that the trim operation is complete before retrying.
+  wait_for_frees(stream);  // Ensure that the trim operation is complete before retrying.
 
   try {
-    return retry_function(bytes, stream);
+    auto* const memory = retry_function(bytes, stream);
+    SIRIUS_LOG_INFO("[defragmenter] {} bytes allocated after trimming the pool", bytes);
+    return memory;
   } catch (...) {
+    SIRIUS_LOG_INFO("[defragmenter] {} bytes not allocated after trimming the pool", bytes);
     // Retry failed — surface the original allocation failure to the caller.
     std::rethrow_exception(eptr);
   }
+}
+
+running_task_stream::running_task_stream(::cuda::stream_ref stream) : _stream(stream)
+{
+  std::lock_guard lock(running_task_streams_mutex);
+  running_task_streams.push_back(stream.get());
+}
+
+running_task_stream::~running_task_stream()
+{
+  std::lock_guard lock(running_task_streams_mutex);
+  running_task_streams.erase(std::ranges::find(running_task_streams, _stream.get()));
 }
 
 }  // namespace memory

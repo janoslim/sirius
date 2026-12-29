@@ -19,6 +19,7 @@
 #include "compressed_disk_representation.hpp"
 #include "compressed_representation.hpp"
 #include "exec/thread_pool.hpp"
+#include "flowcsd/espresso_settings.hpp"
 #include "sirius_config.hpp"
 #include "spill_io.hpp"
 #include "telemetry/nvtx.hpp"
@@ -177,6 +178,13 @@ void set_spill_compression_settings(spill_compression_settings const& settings)
 
 void apply_spill_compression_config(compression_config const& config)
 {
+  // A SmartSSD card scan keeps a GPU kernel running, and no kernel can be loaded meanwhile. Spill
+  // compression compiles its kernels during a query, so the two would wait for each other forever.
+  if (config.enable_spill_compression && flowcsd::espresso_v1222_enabled()) {
+    throw std::runtime_error(
+      "enable_spill_compression must be off while ESPRESSO_V1222_RUNTIME=1: it loads GPU kernels "
+      "during a query, which waits forever behind the kernel that serves the cards");
+  }
   set_spill_compression_settings({
     .enabled                 = config.enable_spill_compression,
     .min_batch_bytes         = config.spill_min_batch_bytes,

@@ -29,6 +29,7 @@
 #include <expression/ast/from_duckdb.hpp>
 #include <expression_evaluator/expression_evaluator.hpp>
 #include <expression_evaluator/gpu_expression_translator_internal.hpp>
+#include <flowcsd/espresso_settings.hpp>
 #include <helper/type_conversions.hpp>
 #include <io/parquet_helpers.hpp>
 #include <log/logging.hpp>
@@ -36,6 +37,7 @@
 #include <op/dynamic_filter/sirius_dynamic_filter.hpp>
 #include <op/scan/detail/read_retirement.hpp>
 #include <op/scan/dynamic_filter_merge.hpp>
+#include <op/scan/espresso_split_reader.hpp>
 #include <op/scan/key_range_pruning.hpp>
 #include <op/scan/parquet_batch_layout.hpp>
 #include <op/scan/parquet_byte_range.hpp>
@@ -467,6 +469,19 @@ key_range_read sources_left_by_key_ranges(parquet_split_info const& split,
   return read;
 }
 
+/// @p read, the part of @p split to read, as a request to the SmartSSD cards names it.
+std::vector<flowcsd::espresso_v1222_file_slice> files_for_the_cards(parquet_split_info const& split,
+                                                                    key_range_read const& read)
+{
+  std::vector<flowcsd::espresso_v1222_file_slice> files;
+  for (std::size_t i = 0; i < read.sources.size(); ++i) {
+    auto const& row_groups = read.sources[i].row_group_indices;
+    files.push_back(
+      {split.rg_slices[read.slices[i]].file_path, {row_groups.begin(), row_groups.end()}});
+  }
+  return files;
+}
+
 //===----------------------------------------------------------------------===//
 // parquet_batch_coalescer
 //===----------------------------------------------------------------------===//
@@ -695,7 +710,9 @@ class parquet_batch_coalescer : public batch_coalescer {
         (!_slices.empty() || !cur_rgs.empty()) && _cap > 0 && prospective_working > _cap;
       bool const row_cap_hit = (!_slices.empty() || !cur_rgs.empty()) &&
                                _acc_rows + cur_rows + rg.num_rows > cudf_max_rows;
-      if (byte_cap_hit || row_cap_hit) {
+      bool const card_cap_hit =
+        split_is_full_for_the_cards(_slices, cur_rgs.size(), prospective_working);
+      if (byte_cap_hit || row_cap_hit || card_cap_hit) {
         seal_file();
         return {emit_current(), false};
       }
@@ -781,8 +798,9 @@ class parquet_batch_coalescer : public batch_coalescer {
   std::unique_ptr<scan_info> emit_current()
   {
     auto reader_options = _run_reader_options ? _run_reader_options : _reader_options;
+    // The SmartSSD cards read their own SSDs, so the host must not read the same pages ahead.
     auto per_slice_ranges =
-      _read_mode == parquet_read_mode::METADATA_ONLY
+      _read_mode == parquet_read_mode::METADATA_ONLY || flowcsd::espresso_v1222_enabled()
         ? std::vector<std::vector<cudf::io::text::byte_range_info>>(_slices.size())
         : slice_column_chunk_ranges(_slices, reader_options, _ranges_cache);
     auto const unskipped = ranges_left_by_key_ranges(reader_options, per_slice_ranges);
@@ -1069,6 +1087,15 @@ parquet_scan_core::parquet_scan_core(std::unique_ptr<parquet_ingestible_table_in
   }
   for (auto const& column : bind.virtual_columns) {
     _virtual_types.emplace(column.column_id, column.type);
+  }
+
+  if (flowcsd::espresso_v1222_enabled()) {
+    _espresso_reader = std::make_unique<espresso_split_reader>(bind, _source_kind);
+    // From here on the filter only prunes row groups; it must not hold what only the cards can
+    // evaluate.
+    if (_info->table_filters) {
+      *_info->table_filters = conditions_for_the_engine(*_info->table_filters);
+    }
   }
 
   // AST translation deferred to materialize_table so a task-local stream is used.
@@ -3055,7 +3082,19 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
   // touching data pages, and it flows through the normal filter / partition / projection
   // assembly below.
   bool const nothing_to_read = read.nothing_left();
-  auto opts                  = *split.reader_options;
+  if (_espresso_reader && !nothing_to_read) {
+    filtered_table result{_espresso_reader->read(files_for_the_cards(split, read),
+                                                 stream,
+                                                 mem_space,
+                                                 like_swar_fastpath,
+                                                 std::move(expression_caches),
+                                                 policy),
+                          filter_state::ROW_FILTERED_AND_PROJECTED};
+    result.execution               = decoded_execution(false, /*assembled=*/true);
+    result.execution->layout_width = result.table.n_columns();
+    return result;
+  }
+  auto opts = *split.reader_options;
   if (nothing_to_read) { opts.set_num_rows(0); }
 
   // Per-task AST translation for reader-side row-group + row pushdown. set_filter
