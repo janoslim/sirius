@@ -203,6 +203,14 @@ class card_scan_flow final : public espresso_v1222_scan_flow {
       conditions.number_ranges.size(),
       conditions.not_null_columns.size(),
       conditions.string_matches.size());
+    SIRIUS_LOG_INFO(
+      "[EspressoScanService]   {} new file(s) in {} submission(s): footers {:.0f} ms, page headers "
+      "{:.0f} ms, first requests {:.0f} ms",
+      stats.opening.new_files,
+      stats.opening.submissions,
+      stats.opening.files_ms,
+      stats.opening.page_headers_ms,
+      stats.opening.requests_ms);
     if (auto const& filter = _request.row_filter.join_filter) {
       SIRIUS_LOG_INFO("[EspressoScanService]   join filter of {} keys on {}",
                       filter->bloom->valid_build_keys,
