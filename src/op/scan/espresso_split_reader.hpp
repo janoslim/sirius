@@ -5,8 +5,9 @@
  * A file lies on one SSD, and only the card of that SSD reads it. All cards work at the same time
  * only if they have the files of many splits at once. So the cards get all splits as soon as they
  * exist, and the task of a split does not wait for its own files: it takes as many row groups as
- * its split has, from whichever card sends them first. Every split has a task, so all row groups
- * are taken when the last task ends.
+ * its split has, from whichever card sends them first. If the cards leave few of their rows, it
+ * takes more, up to the size of a batch, and so many less are due from the tasks after it; the last
+ * ones may get no row. Every split has a task, so all row groups are taken when the last task ends.
  *
  * Steps per split:
  *   1. Give the cards the splits that they do not have yet, with every condition and join filter
@@ -54,7 +55,7 @@ namespace sirius::op::scan {
 struct espresso_split_share {
   std::vector<row_group_slice> slices;  ///< Of the split itself
   bool is_submitted              = false;
-  std::size_t row_groups_to_take = 0;  ///< Known once the split is submitted
+  std::size_t row_groups_to_take = 0;  ///< That are still due. Known once the split is submitted
   /// Taken by an attempt of the task, one entry per row group. If the task comes back, that attempt
   /// has failed and they have to be read again.
   std::vector<flowcsd::espresso_v1222_file_slice> taken;
@@ -94,7 +95,7 @@ class espresso_split_reader {
   }
 
   /// Output rows for the task of @p share, final except for what the join filters may still let
-  /// through. Nullopt if no row group is left for it.
+  /// through. Nullopt if the cards had no row group to read so far, so their columns are unknown.
   [[nodiscard]] std::optional<owning_table_view> read(
     std::shared_ptr<espresso_split_share> const& share,
     row_groups_to_read_fn const& row_groups_to_read,
@@ -154,6 +155,9 @@ class espresso_split_reader {
   std::vector<submitted_file> _submitted_files;              ///< To _flow
   std::vector<submitted_row_group> _submitted_row_groups;    ///< To _flow, by their number there
   std::size_t _row_groups_left = 0;                          ///< Of all submitted files
+  /// By tasks beyond their share. Together with _row_groups_left it is what is due from all tasks.
+  std::size_t _row_groups_taken_early = 0;
+  std::unique_ptr<cudf::table> _no_rows;  ///< The columns that the cards return, without a row
   // Splits that were read alone, because a join filter of the scan was still to come.
   std::size_t _splits_read_alone = 0;
   std::chrono::nanoseconds _time_alone{0};

@@ -8,6 +8,7 @@
 #include "op/scan/parquet_schema_mapping.hpp"
 
 #include <cudf/concatenate.hpp>
+#include <cudf/copying.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -94,18 +95,31 @@ std::vector<std::size_t> column_positions(std::vector<gpu_join_filter> const& fi
   return positions;
 }
 
-/// @p parts as one table; null without parts.
+/// @p parts as one table; null without parts. It is made column by column, and the parts of a
+/// column are freed before the next one, because the GPU memory may not hold all rows twice.
 std::unique_ptr<cudf::table> concatenated(std::vector<std::unique_ptr<cudf::table>> parts,
                                           ::cuda::stream_ref stream,
                                           rmm::device_async_resource_ref mr)
 {
   if (parts.empty()) { return nullptr; }
   if (parts.size() == 1) { return std::move(parts.front()); }
-  std::vector<cudf::table_view> views;
+
+  std::vector<std::vector<std::unique_ptr<cudf::column>>> columns_of_parts;
   for (auto const& part : parts) {
-    views.push_back(part->view());
+    columns_of_parts.push_back(part->release());
   }
-  return cudf::concatenate(views, stream, mr);
+  std::vector<std::unique_ptr<cudf::column>> whole_columns;
+  for (std::size_t i = 0; i < columns_of_parts.front().size(); ++i) {
+    std::vector<cudf::column_view> views;
+    for (auto const& columns : columns_of_parts) {
+      views.push_back(columns[i]->view());
+    }
+    whole_columns.push_back(cudf::concatenate(views, stream, mr));
+    for (auto& columns : columns_of_parts) {
+      columns[i].reset();
+    }
+  }
+  return std::make_unique<cudf::table>(std::move(whole_columns));
 }
 
 [[noreturn]] void fail(std::string const& message)
@@ -247,24 +261,39 @@ std::vector<std::unique_ptr<cudf::table>> espresso_split_reader::take_alone(
   return parts;
 }
 
-/// Takes as many row groups as the split of the task has. Meanwhile the cards get all splits that
-/// exist by now, or else only the one of the task.
+/// Takes at least the share of the task, and more until its table is as large as a batch: the cards
+/// may leave few rows of a row group. Meanwhile the cards get all splits that exist by now, or else
+/// only the one of the task.
 std::vector<std::unique_ptr<cudf::table>> espresso_split_reader::take_share(turn const& now,
                                                                             bool submits_all)
 {
   std::vector<std::unique_ptr<cudf::table>> parts;
+  std::size_t bytes = 0;
   while (true) {
     if (submits_all) {
       submit(now, _waiting->all());
     } else if (!now.share->is_submitted) {
       submit(now, {now.share});
     }
-    if (now.share->row_groups_to_take == 0) { break; }
-    auto batch = _flow->take(now.share->row_groups_to_take, _batch_bytes, now.stream, now.mr);
+    // What other tasks have taken beyond their share is no longer due from this one.
+    auto const taken_by_others = std::min(now.share->row_groups_to_take, _row_groups_taken_early);
+    now.share->row_groups_to_take -= taken_by_others;
+    _row_groups_taken_early -= taken_by_others;
+
+    bool const is_full = bytes >= _batch_bytes;
+    auto const at_most = is_full ? now.share->row_groups_to_take : _row_groups_left;
+    if (at_most == 0) { break; }
+    auto batch =
+      _flow->take(at_most, is_full ? _batch_bytes : _batch_bytes - bytes, now.stream, now.mr);
     finish(*now.share, batch.finished_row_groups);
-    parts.push_back(std::move(batch.rows));
+    if (!_no_rows) { _no_rows = cudf::empty_like(batch.rows->view()); }
+    if (batch.rows->num_rows() > 0) {
+      bytes += batch.rows->alloc_size();
+      parts.push_back(std::move(batch.rows));
+    }
   }
   if (_flow && _row_groups_left == 0) { end_flow(); }
+  if (parts.empty() && _no_rows) { parts.push_back(cudf::empty_like(_no_rows->view())); }
   return parts;
 }
 
@@ -344,9 +373,9 @@ std::vector<std::uint32_t> espresso_split_reader::give_to_cards(
 void espresso_split_reader::finish(espresso_split_share& share,
                                    std::vector<std::size_t> const& row_groups)
 {
-  if (row_groups.empty() || row_groups.size() > share.row_groups_to_take) {
+  if (row_groups.empty() || row_groups.size() > _row_groups_left) {
     fail("the cards finished " + std::to_string(row_groups.size()) + " row groups, but 1 to " +
-         std::to_string(share.row_groups_to_take) + " were asked for");
+         std::to_string(_row_groups_left) + " are left");
   }
   for (auto const number : row_groups) {
     auto& one  = _submitted_row_groups.at(number);
@@ -359,7 +388,9 @@ void espresso_split_reader::finish(espresso_split_share& share,
     --file.row_groups_left;
     share.taken.push_back({file.path, {one.row_group}});
   }
-  share.row_groups_to_take -= row_groups.size();
+  auto const of_the_share = std::min(row_groups.size(), share.row_groups_to_take);
+  share.row_groups_to_take -= of_the_share;
+  _row_groups_taken_early += row_groups.size() - of_the_share;
   _row_groups_left -= row_groups.size();
 }
 
