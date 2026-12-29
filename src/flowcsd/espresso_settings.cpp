@@ -145,7 +145,8 @@ espresso_filtering_joins espresso_v1222_filtering_joins()
   auto const value = required(JOIN_FILTERS);
   if (value == "none") { return espresso_filtering_joins::NONE; }
   if (value == "small") { return espresso_filtering_joins::SMALL; }
-  fail(JOIN_FILTERS, "must be none or small, but is " + value);
+  if (value == "small_and_large") { return espresso_filtering_joins::SMALL_AND_LARGE; }
+  fail(JOIN_FILTERS, "must be none, small or small_and_large, but is " + value);
 }
 
 }  // namespace sirius::flowcsd

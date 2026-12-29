@@ -13,9 +13,11 @@
  *                              in espresso/runtime_v1222/page_encodings
  *   ESPRESSO_V1222_JOIN_FILTERS
  *                              which joins filter the rows that the cards send:
- *                              none   no join
- *                              small  joins whose keys fit the cards' Bloom filter
- *                              The engine's own join filters on the GPU stay on in both
+ *                              none             no join
+ *                              small            joins whose keys fit the cards' Bloom filter
+ *                              small_and_large  also larger ones: the cards send the key columns
+ *                                               first and the GPU tests them
+ *                              The engine's own join filters on the GPU stay on in all three
  *   ESPRESSO_V1222_STAGE_LOG   optional: CSV file with the times of every card request
  *                              (espresso_stage_log.hpp)
  *
@@ -31,7 +33,7 @@
 namespace sirius::flowcsd {
 
 /// Which joins filter the rows that the cards send (ESPRESSO_V1222_JOIN_FILTERS).
-enum class espresso_filtering_joins { NONE, SMALL };
+enum class espresso_filtering_joins { NONE, SMALL, SMALL_AND_LARGE };
 
 struct EspressoSettings {
   std::string xclbin_path;

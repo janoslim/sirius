@@ -41,10 +41,22 @@ struct espresso_v1222_row_filter {
 /** Whether the cards can evaluate a string condition (the size of their pattern memory). */
 [[nodiscard]] bool espresso_cards_accept(string_match_condition const& condition);
 
+/** Asks the cards for some columns first, and for the others only in the rows that the GPU keeps.
+ */
+struct espresso_v1222_key_first_read {
+  std::vector<std::string> key_columns;  // some of the projected columns, but not all
+  // Called once per row group with its rows that passed the cards' conditions. Returns one BOOL8
+  // value per row, never NULL.
+  std::function<std::unique_ptr<cudf::column>(
+    cudf::table_view const& keys, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr)>
+    rows_to_keep;
+};
+
 struct espresso_v1222_scan_request {
   std::vector<espresso_v1222_file_slice> file_slices;
   std::vector<std::string> projected_columns;  // empty = all columns
   espresso_v1222_row_filter row_filter;
+  std::optional<espresso_v1222_key_first_read> key_first;  // empty = all columns at once
 };
 
 /** Returns the projected columns of the rows that pass everything in the request, or throws. */

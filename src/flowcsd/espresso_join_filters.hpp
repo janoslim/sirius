@@ -35,6 +35,8 @@ struct published_espresso_join_filter {
   std::uint64_t publication_id   = 0;  // names the image, so that the cards load it only once
   std::uint64_t valid_build_keys = 0;
   std::shared_ptr<rmm::device_buffer> jf_bloom_1mib;  // the filter in GPU memory
+  // Sirius's own GPU filter over the same keys, or null: it has nothing to add to this one.
+  std::shared_ptr<void const> same_keys_on_gpu;
 };
 
 /**

@@ -84,6 +84,19 @@ std::optional<card::NamedJoinBloomFilter> to_bloom_filter(
     .image_id   = filter->bloom->publication_id};
 }
 
+std::optional<card::NamedKeyFirstRead> to_key_first_read(
+  std::optional<espresso_v1222_key_first_read> const& read)
+{
+  if (!read) { return std::nullopt; }
+  return card::NamedKeyFirstRead{
+    .key_columns = read->key_columns,
+    .is_needed   = [rows_to_keep = read->rows_to_keep](cudf::table_view const& keys,
+                                                     ::cuda::stream_ref stream,
+                                                     rmm::device_async_resource_ref mr) {
+      return rows_to_keep(keys, stream, mr);
+    }};
+}
+
 card::ScanDispatchRequest to_dispatch_request(espresso_v1222_scan_request const& request)
 {
   card::ScanDispatchRequest dispatch;
@@ -92,6 +105,7 @@ card::ScanDispatchRequest to_dispatch_request(espresso_v1222_scan_request const&
   dispatch.predicates        = to_number_predicates(request.row_filter.conditions);
   dispatch.string_predicates = to_string_predicates(request.row_filter.conditions);
   dispatch.bloom             = to_bloom_filter(request.row_filter.join_filter);
+  dispatch.key_first         = to_key_first_read(request.key_first);
   return dispatch;
 }
 
@@ -115,6 +129,15 @@ void log_scan(espresso_v1222_scan_request const& request, card::ScanSessionStats
     SIRIUS_LOG_INFO("[EspressoScanService]   join filter of {} keys on {}",
                     filter->bloom->valid_build_keys,
                     filter->probe_column);
+  }
+  if (request.key_first) {
+    SIRIUS_LOG_INFO(
+      "[EspressoScanService]   {} read first: {} rows passed the cards, {} of them the GPU, {} "
+      "second request(s)",
+      request.key_first->key_columns.front(),
+      stats.two_step.passed_rows,
+      stats.two_step.surviving_rows,
+      stats.two_step.second_requests);
   }
 }
 

@@ -3083,7 +3083,8 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
   // assembly below.
   bool const nothing_to_read = read.nothing_left();
   if (_espresso_reader && !nothing_to_read) {
-    filtered_table result{_espresso_reader->read(files_for_the_cards(split, read),
+    filtered_table result{_espresso_reader->read(split,
+                                                 files_for_the_cards(split, read),
                                                  stream,
                                                  mem_space,
                                                  like_swar_fastpath,

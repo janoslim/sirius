@@ -330,6 +330,7 @@ std::vector<flowcsd::espresso_join_filter_entry> make_espresso_filters(
   if (targets.empty()) { return {}; }
   auto const filter = flowcsd::build_espresso_join_filter(column, valid_rows, stream, mr);
   if (!filter) { return {}; }
+  filter->same_keys_on_gpu = filters.membership;
 
   std::vector<flowcsd::espresso_join_filter_entry> entries;
   for (auto const& target : targets) {
