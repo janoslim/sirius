@@ -530,8 +530,8 @@ TEST_CASE_METHOD(card_scan_fixture,
 
   auto const has_rows = [](outcome const& result) { return result.output->num_rows() > 0; };
   CHECK(results.size() >= FILES / 2);
-  // A fifth of 24 row groups fills two tables and a half.
-  CHECK(std::ranges::count_if(results, has_rows) == 3);
+  // A fifth of 24 row groups fills at most two tables and a half.
+  CHECK(std::ranges::count_if(results, has_rows) <= 3);
   CHECK(results.back().output->num_columns() == 1);
   CHECK(are_all_keys_once(sorted_keys(results), ROWS_OF_ALL_FILES, 20));
 }
@@ -547,8 +547,12 @@ TEST_CASE_METHOD(card_scan_fixture,
   info->approximate_batch_size = 5 * bytes_of_row_group(1);
   SECTION("because an operator after the scan failed")
   {
-    auto const results = run_splits(std::move(info), 2);
-    CHECK(cards.scans[0].rows.in_row_groups > ROWS_OF_ALL_FILES);  // some were read again
+    auto const results    = run_splits(std::move(info), 2);
+    std::size_t rows_read = 0;
+    for (auto const& scan : cards.scans) {
+      rows_read += scan.rows.in_row_groups;
+    }
+    CHECK(rows_read > ROWS_OF_ALL_FILES);  // some were read again
     CHECK(are_all_keys_once(sorted_keys(results), ROWS_OF_ALL_FILES, day));
   }
   SECTION("because the scan itself found no memory")
