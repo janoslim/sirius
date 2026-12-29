@@ -198,25 +198,31 @@ class espresso_card_double {
         std::ranges::count_if(_waiting, [](auto const& row_groups) { return !row_groups.empty(); });
       _scan.takes.push_back({static_cast<std::size_t>(with_work), _finished});
 
+      std::vector<std::size_t> cards;  // whose next row group is finished
+      for (std::size_t j = 0; j < CARDS && cards.size() < max_row_groups; ++j) {
+        auto const card = (_next_card + j) % CARDS;
+        if (!_waiting[card].empty()) { cards.push_back(card); }
+      }
+      if (cards.empty()) { throw std::runtime_error("espresso_card_double: no row group left"); }
+
       flowcsd::espresso_v1222_scan_batch batch;
       std::vector<std::unique_ptr<cudf::table>> tables;
-      for (std::size_t i = 0; i < CARDS && tables.size() < max_row_groups; ++i) {
-        auto& row_groups = _waiting[_next_card];
-        _next_card       = (_next_card + 1) % CARDS;
-        if (row_groups.empty()) { continue; }
-        auto const [number, path, row_group] = row_groups.front();
-        if (!std::exchange(_cards.repeats_a_row_group, false)) { row_groups.pop_front(); }
+      std::vector<cudf::table_view> views;
+      for (auto const card : cards) {
+        auto const& [number, path, row_group] = _waiting[card].front();
         batch.finished_row_groups.push_back(number);
         tables.push_back(_cards.answer_row_group(
           _scan, path, static_cast<cudf::size_type>(row_group), stream, mr));
-      }
-      if (tables.empty()) { throw std::runtime_error("espresso_card_double: no row group left"); }
-      std::vector<cudf::table_view> views;
-      for (auto const& table : tables) {
-        views.push_back(table->view());
+        views.push_back(tables.back()->view());
       }
       batch.rows = cudf::concatenate(views, stream, mr);
-      _finished += tables.size();
+
+      // Only now, because nothing may be lost when the memory was not enough.
+      for (auto const card : cards) {
+        if (!std::exchange(_cards.repeats_a_row_group, false)) { _waiting[card].pop_front(); }
+      }
+      _next_card = (cards.back() + 1) % CARDS;
+      _finished += cards.size();
       return batch;
     }
 
