@@ -17,6 +17,7 @@
 #include "op/sirius_physical_concat.hpp"
 
 #include "data/data_batch_utils.hpp"
+#include "flowcsd/espresso_v1222_bridge.hpp"
 #include "flowcsd/flowcsd_stats.hpp"
 #include "memory/managed_hash_join_memory.hpp"
 #include "op/merge/gpu_merge_impl.hpp"
@@ -92,6 +93,10 @@ std::optional<std::vector<uint64_t>> sirius_physical_concat::plan_pull_for_parti
     // A concat-all group is the whole partition, so it can only form once the source is done.
     if (!pipeline_finished) { return std::nullopt; }
     return batch_ids;
+  }
+
+  if (repo.num_partitions() == 1 && passthrough_probe_microbatch()) {
+    return std::vector<uint64_t>{batch_ids.front()};
   }
 
   std::vector<uint64_t> group;
@@ -289,6 +294,14 @@ bool sirius_physical_concat::builds_managed_hash_state() const
 {
   auto const* join = dynamic_cast<sirius_physical_hash_join const*>(_downstream_join);
   return _is_build && join != nullptr && join->keeps_hash_state_in_managed_memory();
+}
+
+bool sirius_physical_concat::passthrough_probe_microbatch() const noexcept
+{
+  if (_is_build || _concat_all || !flowcsd::espresso_v1222_enabled()) {
+    return false;
+  }
+  return dynamic_cast<sirius_physical_hash_join const*>(_downstream_join) != nullptr;
 }
 
 std::shared_ptr<cucascade::data_batch> sirius_physical_concat::fold_build_into_managed_memory(

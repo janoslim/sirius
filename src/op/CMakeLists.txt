@@ -20,6 +20,7 @@ target_sources(
           scan/owning_table_view.cpp
           scan/parquet_batch_layout.cpp
           scan/parquet_schema_mapping.cpp
+          scan/espresso_scan_plan.cpp
           scan/scan_plan.cpp
           scan/scan_filter_analysis.cpp
           scan/scan_utils.cpp

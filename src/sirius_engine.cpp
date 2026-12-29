@@ -20,6 +20,7 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parallel/thread_context.hpp"
+#include "flowcsd/espresso_v1222_bridge.hpp"
 #include "flowcsd/flowcsd_stats.hpp"
 #include "io/sirius_datasource.hpp"
 #include "log/logging.hpp"
@@ -160,6 +161,8 @@ sirius_engine::~sirius_engine()
       runtime->mark_runtime_unavailable();
     }
   }
+  // Clear global Espresso join filters only after worker retirement completes (matches reset()).
+  if (flowcsd::espresso_v1222_enabled()) { flowcsd::clear_espresso_join_filters(); }
   try {
     query_handle_.finished();
   } catch (std::exception const& e) {
@@ -180,6 +183,7 @@ void sirius_engine::quiesce_plan_users()
 void sirius_engine::reset()
 {
   quiesce_plan_users();
+  if (flowcsd::espresso_v1222_enabled()) { flowcsd::clear_espresso_join_filters(); }
   // Before the plan: the query indexes it, so it must not outlive a plan swap.
   query_.reset();
   sirius_physical_plan = nullptr;

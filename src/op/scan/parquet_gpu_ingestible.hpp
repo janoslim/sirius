@@ -65,6 +65,8 @@ class sirius_dynamic_filter_set;
 
 namespace sirius::op::scan {
 
+struct espresso_scan_plan;
+
 //===----------------------------------------------------------------------===//
 // parquet_ingestible_table_info
 //===----------------------------------------------------------------------===//
@@ -431,6 +433,15 @@ class parquet_gpu_ingestible : public gpu_ingestible {
 
   [[nodiscard]] bool can_project_during_filter() const noexcept;
 
+  /// Read a split with the SmartSSD cards: they filter and return only the needed columns, then the
+  /// GPU evaluates the conditions that the cards could not.
+  [[nodiscard]] filtered_table materialize_on_espresso_cards(
+    parquet_split_info const& split,
+    ::cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr,
+    bool like_swar_fastpath,
+    std::shared_ptr<const like_multiliteral_cache> like_cache) const;
+
   std::unique_ptr<parquet_ingestible_table_info> _info;
   // Built only when physical evidence is consumed, after finalize has published it.
   std::once_flag _evidence_index_once;
@@ -463,6 +474,9 @@ class parquet_gpu_ingestible : public gpu_ingestible {
   // so post_filter_and_project assembles the residual from what the batch
   // reports rather than from anything precomputed here.
   residual_filter _residual;
+
+  // How the SmartSSD cards and the GPU share this scan. Null unless ESPRESSO_V1222_RUNTIME=1.
+  std::unique_ptr<espresso_scan_plan const> _espresso_plan;
 
   // The part of _duckdb_filter_expression safe to push into the reader: the
   // full predicate minus any top-level AND conjunct that cuDF's row-group

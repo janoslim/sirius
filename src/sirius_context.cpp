@@ -28,6 +28,8 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/planner.hpp"
 #include "exec/stream_bind_catalog.hpp"
+#include "flowcsd/espresso_scan_service.hpp"
+#include "flowcsd/espresso_settings.hpp"
 #include "helper/transaction_utils.hpp"
 #include "log/duckdb_sink.hpp"
 #include "log/logging.hpp"
@@ -885,6 +887,9 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
     }
   } pinned_rollback{this};
 
+  // Checked first: a wrong setting must stop the start before anything is opened.
+  auto const espresso_settings = sirius::flowcsd::EspressoSettings::from_environment();
+
   auto quent_context = sirius::telemetry::make_quent_context(config.get_telemetry_config());
   cucascade::memory::topology_discovery discovery;
   if (!discovery.discover(cucascade::memory::NetworkDeviceVerification::EXISTS_ACTIVE_IP,
@@ -1173,6 +1178,19 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
     executor->set_pipeline_task_queue(task_scheduler_->get_pipeline_task_queue());
   }
 
+  // Open the SmartSSD cards (ESPRESSO_V1222_RUNTIME=1) here, so this start-up work stays out of the
+  // query time and every worker started below finds the scan dispatcher registered.
+  if (espresso_settings) {
+    if (active_gpu_ids.size() != 1) {
+      throw std::runtime_error(
+        "SiriusContext: ESPRESSO_V1222_RUNTIME=1 needs exactly one GPU (topology.num_gpus: 1), "
+        "because the cards write into the memory of one GPU");
+    }
+    rmm::cuda_set_device_raii device_guard{rmm::cuda_device_id{active_gpu_ids.front()}};
+    espresso_scan_service_ =
+      std::make_unique<sirius::flowcsd::EspressoScanService>(*espresso_settings);
+  }
+
   // Start everything -- downgrade executors deferred until now
   for (auto& executor : downgrade_executors_) {
     executor->start();
@@ -1230,6 +1248,10 @@ void SiriusContext::terminate()
   cudaDeviceSynchronize();
 
   scan_manager_.reset();
+
+  // Close the SmartSSD cards: no worker can start a scan any more, the device is idle, and the
+  // memory manager whose resources the scans used is still alive.
+  espresso_scan_service_.reset();
 
   // Free pinned cuVS indexes and release their GPU reservations while the
   // memory manager is still alive. The device was synchronized just above, so

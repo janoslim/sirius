@@ -17,6 +17,7 @@
 #include "op/dynamic_filter/dynamic_filter_publisher.hpp"
 
 #include "data/data_batch_utils.hpp"
+#include "flowcsd/espresso_v1222_bridge.hpp"
 #include "helper/numeric_narrowing.hpp"
 #include "log/logging.hpp"
 #include "op/dynamic_filter/detail/accumulated_bloom_builder.hpp"
@@ -1016,6 +1017,9 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
   auto const l2_bytes      = device_l2_cache_bytes(plan.replica_spaces());
 
   std::vector<key_filters> per_key(admitted_keys.size());
+  std::vector<std::pair<std::string, std::shared_ptr<flowcsd::published_espresso_join_filter>>>
+    pending_espresso_filters;
+  bool espresso_filter_built = false;
   // Build columns restored from a narrowed carrier; filters copy from them asynchronously on
   // `stream`, so they must outlive the synchronize below.
   std::vector<std::unique_ptr<cudf::column>> restored_build_columns;
@@ -1186,6 +1190,43 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
       }
       if (filters.membership) { ++outcome.membership_filters_built; }
       if (filters.zone_map) { ++outcome.zone_map_filters_built; }
+
+      // Espresso v1222 our-path hook: build Mode 1/Mode 2 entries only when at least one active
+      // target accepts this key, and publish only after stream.sync() and before_fanout() pass.
+      if (flowcsd::espresso_v1222_enabled()) {
+        std::vector<std::string> matching_target_keys;
+        for (auto const& target : probe_targets) {
+          if (!target.filter_set || !target.filter_set->accepting_filters()) { continue; }
+          for (auto const& binding : target.key_bindings) {
+            if (binding.admitted_key_index != admitted_key_index) { continue; }
+            // The card hashes stored integers, so both sides must store equal keys as equal
+            // integers: the rule that fan_out applies to the other membership filters.
+            if (!filters.membership_domain.has_value() ||
+                !membership_probe_compatible(*filters.membership_domain,
+                                             binding.probe_storage_type)) {
+              continue;
+            }
+            matching_target_keys.push_back(flowcsd::espresso_join_filter_key(
+              target.filter_set.get(), binding.channel_push_ordinal));
+          }
+        }
+        if (!matching_target_keys.empty()) {
+          auto const built = flowcsd::build_espresso_join_filter(
+            col,
+            static_cast<std::uint32_t>(admitted_key.build_key_ordinal),
+            build_rows,
+            valid_rows,
+            source_device,
+            stream,
+            allocator_ref);
+          if (built && built->mode == flowcsd::espresso_join_filter_mode::BLOOM_ONE_PASS) {
+            espresso_filter_built = true;
+          }
+          for (auto& target_key : matching_target_keys) {
+            pending_espresso_filters.emplace_back(std::move(target_key), built);
+          }
+        }
+      }
       SIRIUS_LOG_DEBUG(
         "[publish_dynamic_filters] dynamic filter key {}: build_rows={} (valid={}) zone_map={} "
         "membership: in_list_set={}B bloom={}B L2={}B inlist_max_l2_fraction={} -> {}",
@@ -1201,7 +1242,7 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
     }
 
     // Finish construction and replication before publishing to independent consumer streams.
-    if (std::ranges::any_of(per_key, [](key_filters const& filters) {
+    if (espresso_filter_built || std::ranges::any_of(per_key, [](key_filters const& filters) {
           return filters.membership || filters.zone_map;
         })) {
       stream.sync();
@@ -1229,6 +1270,7 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
     // publication after construction and replication, but before the first push to any target
     // channel, providing a mechanism to separate replication from publication.
     if (before_fanout && !before_fanout()) { return outcome; }
+    flowcsd::register_espresso_join_filters(pending_espresso_filters);
 
     auto const counts = fan_out(plan, producers, per_key, [] {});
     SIRIUS_LOG_INFO(

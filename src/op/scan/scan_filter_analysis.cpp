@@ -416,6 +416,16 @@ sirius::decode_range clamp_to_decode_range(sirius::numeric_range const& acc)
 
 }  // namespace
 
+std::optional<sirius::decode_range> exact_stored_range(duckdb::Expression const& condition,
+                                                       sirius::logical_type const& column_type)
+{
+  auto range           = full_decoded_domain();
+  bool fully_covered   = true;
+  bool const any_bound = fold_expression_conjunct(condition, column_type, range, fully_covered);
+  if (!any_bound || !fully_covered) { return std::nullopt; }
+  return clamp_to_decode_range(range);
+}
+
 scan_filter_analysis analyze_scan_filters(
   const duckdb::TableFilterSet& filters,
   const duckdb::vector<duckdb::ColumnIndex>& column_ids,

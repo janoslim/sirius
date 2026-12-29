@@ -114,6 +114,17 @@ scan_filter_analysis analyze_scan_filters(
   const std::unordered_set<std::size_t>& filter_only_primary_indices = {});
 
 /**
+ * @brief The inclusive range of stored integers that @p condition keeps, or nullopt when it is not
+ * exactly one range.
+ *
+ * Recognizes what @ref analyze_scan_filters recognizes (constant comparisons and ANDs of them,
+ * including a DATE column cast to a timestamp), for a single condition over column reference 0 of
+ * type @p column_type. A condition no stored value satisfies returns lo > hi.
+ */
+std::optional<sirius::decode_range> exact_stored_range(duckdb::Expression const& condition,
+                                                       sirius::logical_type const& column_type);
+
+/**
  * @brief Turn @p analysis into the request one decoder can act on.
  *
  * @p primary_index_by_slot maps each column the decode will produce onto the

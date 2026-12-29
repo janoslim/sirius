@@ -68,6 +68,10 @@ namespace sirius::vss {
 class cuvs_index_cache;
 }  // namespace sirius::vss
 
+namespace sirius::flowcsd {
+class EspressoScanService;
+}  // namespace sirius::flowcsd
+
 namespace sirius::memory {
 class numa_small_pinned_mr;
 class topology_index;
@@ -907,6 +911,10 @@ class SiriusContext : public ClientContextState {
   // reservation into the manager's GPU spaces, so the manager must outlive the
   // cache. Also reset explicitly in terminate() before the manager is torn down.
   std::unique_ptr<sirius::vss::cuvs_index_cache> cuvs_index_cache_;
+  // The SmartSSD cards, open only with ESPRESSO_V1222_RUNTIME=1. Declared after memory_manager_ and
+  // before the workers below: its scans allocate from the manager and run on those workers, so it
+  // must go after the workers and before the manager. terminate() keeps the same order.
+  std::unique_ptr<sirius::flowcsd::EspressoScanService> espresso_scan_service_;
   // Single source of truth for the GPU<->NUMA hardware topology, scoped to the
   // memory manager's reserved GPU/HOST spaces. Shared by shared_ptr copy with
   // the small-pinned allocator, downgrade executors, task_creator, and

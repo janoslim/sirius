@@ -39,6 +39,8 @@
 #include "exec/stream_plan_bindings.hpp"
 #include "expression/ast/from_duckdb.hpp"
 #include "expression/ast/node.hpp"
+#include "flowcsd/espresso_v1222_bridge.hpp"
+#include "flowcsd/scan_condition_translator.hpp"
 #include "helper/numeric_narrowing.hpp"
 #include "helper/type_conversions.hpp"
 #include "io/uri_parser.hpp"
@@ -404,6 +406,27 @@ void reject_untranslatable_table_filter(duckdb::TableFilter const& filter,
     throw duckdb::NotImplementedException("Unsupported filter predicate on column '" + column_name +
                                           "' (falling back to CPU): " + expression->ToString());
   }
+}
+
+/// The part of a pushed-down filter that the GPU has to evaluate, or nullopt when that is all of
+/// it. The SmartSSD cards evaluate their part of a Parquet scan's filter themselves, also
+/// conditions that Sirius has no expression for (ILIKE).
+std::optional<duckdb::TableFilterSet> filters_left_by_the_cards(
+  duckdb::LogicalGet const& op,
+  duckdb::TableFilterSet const& table_filters,
+  duckdb::vector<duckdb::ColumnIndex> const& column_ids)
+{
+  auto const& function = op.function.GetName();
+  if (!sirius::flowcsd::espresso_v1222_enabled() ||
+      (function != "read_parquet" && function != "parquet_scan")) {
+    return std::nullopt;
+  }
+  return sirius::flowcsd::translate_scan_filter(table_filters,
+                                                column_ids,
+                                                duckdb::IdentifiersToStrings(op.names),
+                                                sirius::from_duckdb_vec(op.returned_types),
+                                                sirius::flowcsd::espresso_cards_accept)
+    .kept;
 }
 
 // True when the MVCC-blind disk-native read of @p table would not reproduce this
@@ -877,10 +900,11 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
 
   duckdb::unique_ptr<duckdb::TableFilterSet> table_filters;
   if (op.table_filters.HasFilters() || op.table_filters.HasMultiColumnFilters()) {
-    table_filters = create_table_filter_set(op.table_filters, column_ids);
+    table_filters                = create_table_filter_set(op.table_filters, column_ids);
+    auto const left_by_the_cards = filters_left_by_the_cards(op, *table_filters, column_ids);
     // Predicates pushed into table_filters bypass the LogicalFilter guard —
     // reject nested columns here too (e.g. `WHERE items IS NULL`).
-    for (auto const& entry : *table_filters) {
+    for (auto const& entry : left_by_the_cards ? *left_by_the_cards : *table_filters) {
       auto const column_id = column_ids[entry.GetIndex()].GetPrimaryIndex();
       if (column_id < op.returned_types.size()) {
         auto const column_name = column_id < op.names.size()

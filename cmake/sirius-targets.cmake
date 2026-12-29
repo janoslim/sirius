@@ -66,6 +66,7 @@ set(SIRIUS_LINK_LIBRARIES
     kvikio::kvikio
     ${FLOWCSD_XRT_COREUTIL}
     ${FLOWCSD_TUTTI_NVM}
+    ${FLOWCSD_UUID}
     CUDA::cuda_driver)  # Key Idea 3 GPU runtime (src/flowcsd/CMakeLists.txt)
 if(BUILD_WITH_CTRACK)
   list(APPEND SIRIUS_LINK_LIBRARIES $<BUILD_INTERFACE:ctrack::ctrack>)

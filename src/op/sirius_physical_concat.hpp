@@ -86,6 +86,10 @@ class sirius_physical_concat : public sirius_physical_partition_consumer_operato
   /// managed memory (sirius_physical_hash_join::keeps_hash_state_in_managed_memory).
   [[nodiscard]] bool builds_managed_hash_state() const;
 
+  /// Espresso v1222 Option A: bypass 256-512 MiB probe-side accumulation on single-partition
+  /// BUILD_PROBE hash joins so L2-resident micro-batches probe immediately without copy.
+  [[nodiscard]] bool passthrough_probe_microbatch() const noexcept;
+
   /**
    * @brief Setting (라): fold a managed join's build into one batch held in managed memory.
    *

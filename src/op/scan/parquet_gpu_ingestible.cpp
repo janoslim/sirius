@@ -23,6 +23,7 @@
 #include <expression/ast/from_duckdb.hpp>
 #include <expression_evaluator/expression_evaluator.hpp>
 #include <expression_evaluator/gpu_expression_translator_internal.hpp>
+#include <flowcsd/espresso_v1222_bridge.hpp>
 #include <flowcsd/flowcsd_stats.hpp>
 #include <helper/type_conversions.hpp>
 #include <io/io_context.hpp>
@@ -33,6 +34,7 @@
 #include <memory/size_arithmetic.hpp>
 #include <op/dynamic_filter/sirius_dynamic_filter.hpp>
 #include <op/scan/dynamic_filter_merge.hpp>
+#include <op/scan/espresso_scan_plan.hpp>
 #include <op/scan/parquet_batch_layout.hpp>
 #include <op/scan/parquet_materialize.hpp>
 #include <op/scan/parquet_metadata.hpp>
@@ -511,7 +513,10 @@ class parquet_batch_coalescer : public batch_coalescer {
       bool const ki3_cap_hit =
         csd_ki3_enabled() && (!_slices.empty() || !cur_rgs.empty()) &&
         (prospective_runs > 32 || prospective_working > (512ULL << 20));
-      if (byte_cap_hit || row_cap_hit || ki3_cap_hit) {
+      bool const espresso_v1222_cap_hit =
+        flowcsd::espresso_v1222_enabled() && (!_slices.empty() || !cur_rgs.empty()) &&
+        (prospective_runs > 16 || prospective_working > (256ULL << 20));
+      if (byte_cap_hit || row_cap_hit || ki3_cap_hit || espresso_v1222_cap_hit) {
         seal_file();
         return {emit_current(), false};
       }
@@ -566,7 +571,8 @@ class parquet_batch_coalescer : public batch_coalescer {
     auto reader_options = _run_reader_options ? _run_reader_options : _reader_options;
     std::vector<std::vector<cudf::io::text::byte_range_info>> per_slice_ranges;
     std::vector<scan_info::fadvise_entry> hints;
-    if (!csd_ki3_enabled()) {
+    // The cards read their own SSDs, so the host must not read the same pages ahead.
+    if (!csd_ki3_enabled() && !flowcsd::espresso_v1222_enabled()) {
       per_slice_ranges = slice_column_chunk_ranges(_slices, reader_options, _ranges_cache);
       hints            = parquet_fadvise_entries(_slices, per_slice_ranges);
     }
@@ -759,6 +765,16 @@ parquet_gpu_ingestible::parquet_gpu_ingestible(std::unique_ptr<parquet_ingestibl
                                                             bind.virtual_columns));
   for (auto const& column : bind.virtual_columns) {
     _virtual_types.emplace(column.column_id, column.type);
+  }
+
+  if (flowcsd::espresso_v1222_enabled()) {
+    _espresso_plan = std::make_unique<espresso_scan_plan const>(
+      make_espresso_scan_plan(bind, flowcsd::espresso_cards_accept));
+    // From here on the filter only prunes row groups; it must not hold what only the cards can
+    // evaluate.
+    if (_info->table_filters) {
+      *_info->table_filters = conditions_for_the_engine(*_info->table_filters);
+    }
   }
 
   // AST translation deferred to materialize_table so a task-local stream is used.
@@ -1738,6 +1754,39 @@ bool parquet_gpu_ingestible::can_project_during_filter() const noexcept
   return true;
 }
 
+filtered_table parquet_gpu_ingestible::materialize_on_espresso_cards(
+  parquet_split_info const& split,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr,
+  bool like_swar_fastpath,
+  std::shared_ptr<const like_multiliteral_cache> like_cache) const
+{
+  auto const& plan = *_espresso_plan;
+  flowcsd::espresso_v1222_scan_request request;
+  for (auto const& slice : split.rg_slices) {
+    request.file_slices.push_back(
+      {slice.file_path, {slice.row_group_indices.begin(), slice.row_group_indices.end()}});
+  }
+  request.projected_columns      = plan.columns.data_column_names();
+  request.row_filter.conditions  = plan.conditions;
+  request.row_filter.join_filter = flowcsd::find_espresso_join_filter(
+    _sirius_dynamic_filters.get(), output_column_names(plan.columns));
+
+  owning_table_view rows{flowcsd::dispatch_espresso_v1222_scan(request, stream, mr)};
+  if (auto const predicate = plan.kept.against({})) {
+    sirius::expression_evaluator evaluator(predicate.get(),
+                                           mr,
+                                           stream,
+                                           strategy_from_config(),
+                                           sirius::expression_evaluator::default_min_ast_size,
+                                           like_swar_fastpath,
+                                           std::move(like_cache));
+    rows = owning_table_view{evaluator.select(rows.view())};
+  }
+  return {assemble_scan_output(plan.columns, std::move(rows), split.partition_values, stream),
+          filter_state::ROW_FILTERED_AND_PROJECTED};
+}
+
 filtered_table parquet_gpu_ingestible::materialize_metadata_to_table(
   op::scan::scan_info const& info,
   const cucascade::memory::memory_space& mem_space,
@@ -1800,6 +1849,14 @@ filtered_table parquet_gpu_ingestible::materialize_metadata_to_table(
     auto const state = gpu_string_filter ? op::scan::filter_state::UNFILTERED
                                          : op::scan::filter_state::ROW_FILTERED_AND_PROJECTED;
     return op::scan::filtered_table{owning_table_view{std::move(table)}, state};
+  }
+  // A split without row groups needs no card: the reader below makes the empty table from the footer.
+  if (_espresso_plan && !all_slices_pruned) {
+    return materialize_on_espresso_cards(split,
+                                         stream,
+                                         mem_space.get_default_allocator(),
+                                         like_swar_fastpath,
+                                         std::move(like_cache));
   }
   // Per-task AST translation for reader-side row-group + row pushdown. set_filter
   // is gated on translation success AND on the per-batch disable_filter_pushdown
