@@ -18,6 +18,7 @@ set(TEST_SOURCES
     test/cpp/scan_manager/test_preparation_config.cpp
     test/cpp/scan/test_native_physical_matrix.cpp
     test/cpp/scan/test_parquet_physical_profile.cpp
+    test/cpp/memory/test_espresso_beside_card_kernel.cpp
     test/cpp/memory/test_numa_small_pinned_mr.cpp
     test/cpp/scan/test_native_checkpoint_lease.cpp
     test/cpp/transparent/test_read_view_comparison.cpp
@@ -52,6 +53,7 @@ set(TEST_SOURCES
     test/cpp/config/test_config_values.cpp
     test/cpp/config/test_config_yaml.cpp
     test/cpp/config/test_context.cpp
+    test/cpp/config/test_espresso_settings.cpp
     test/cpp/config/test_public_execution_internal.cpp
     test/cpp/config/test_object_store_config.cpp
     test/cpp/config/test_scan_manager_config.cpp
@@ -180,6 +182,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_delim_aggregate_reuse.cpp
     test/cpp/integration/test_gpu_execution_delim_cte_rewrites.cpp
     test/cpp/integration/test_gpu_execution_equal_join_sharing.cpp
+    test/cpp/integration/test_gpu_execution_espresso.cpp
     test/cpp/integration/test_gpu_execution_exists_minmax_rewrite.cpp
     test/cpp/integration/test_gpu_execution_partial_aggregate_pushdown.cpp
     test/cpp/integration/test_gpu_execution_narrowing_expression_pushdown.cpp
@@ -473,6 +476,9 @@ set(TEST_SOURCES
     test/cpp/scan/test_duckdb_native_walker.cpp
     test/cpp/scan/test_dynamic_filter_merge.cpp
     test/cpp/scan/test_dynamic_filter_integration.cpp
+    test/cpp/scan/test_espresso_gpu_join_filters.cpp
+    test/cpp/scan/test_espresso_join_read_planner.cpp
+    test/cpp/scan/test_espresso_scan.cpp
     test/cpp/scan/test_fused_membership_mask.cpp
     test/cpp/scan/test_fused_scan_filter_delivery.cpp
     test/cpp/scan/test_iceberg_batch_layout.cpp
@@ -494,6 +500,7 @@ set(TEST_SOURCES
     test/cpp/scan/test_parquet_schema_mapping.cpp
     test/cpp/scan/test_parquet_null_count_pruning.cpp
     test/cpp/scan/test_residual_filter.cpp
+    test/cpp/scan/test_scan_condition_translator.cpp
     test/cpp/scan/test_scan_execution.cpp
     test/cpp/scan/test_scan_materialization.cpp
     test/cpp/scan/test_row_lineage.cpp

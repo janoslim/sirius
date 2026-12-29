@@ -148,6 +148,8 @@ target_include_directories(
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/compression/simpatico_codegen/src>
+    # The Bloom hash of the SmartSSD cards, for test/cpp/utils/espresso_card_double.hpp.
+    ${FLOWCSD_ESPRESSO_V1222_DIR}/include
 )
 
 if(SIRIUS_ENABLE_MELD_UNITS)
