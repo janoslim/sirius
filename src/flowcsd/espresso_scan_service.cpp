@@ -8,6 +8,7 @@
 #include <rmm/cuda_stream_view.hpp>
 
 #include <cstdint>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -114,6 +115,44 @@ card::ScanDispatchRequest to_dispatch_request(espresso_v1222_scan_request const&
   return dispatch;
 }
 
+/// Rows of all row groups that the scan reads, before any condition.
+std::uint64_t rows_to_scan(card::ScanDispatchRequest const& dispatch,
+                           card::GpuFilesystem const& filesystem)
+{
+  std::uint64_t rows = 0;
+  for (auto const& slice : dispatch.file_slices) {
+    auto const file             = filesystem.find_file_id(slice.file_path);
+    auto const& wanted          = slice.row_group_indices;
+    auto const row_groups       = filesystem.host_file_header(file).num_row_groups;
+    std::uint32_t const scanned = wanted.empty() ? row_groups : wanted.size();
+    for (std::uint32_t i = 0; i < scanned; ++i) {
+      rows += filesystem.host_row_group_rows(file, wanted.empty() ? i : wanted[i]);
+    }
+  }
+  return rows;
+}
+
+/// One line per scan. Whether a join filter reached the cards shows nowhere else: without it the
+/// answer is right as well, only slower.
+void log_scan(espresso_v1222_scan_request const& request,
+              card::ScanDispatchRequest const& dispatch,
+              card::ScanSessionStats const& stats,
+              std::uint64_t rows_read)
+{
+  auto const& join_filter = request.row_filter.join_filter;
+  SIRIUS_LOG_INFO(
+    "[EspressoScanService] scan of {} (+{} files): {} request(s), {} rows in, {} rows out, {} number "
+    "and {} string condition(s), join filter: {}",
+    std::filesystem::path(dispatch.file_slices.front().file_path).filename().string(),
+    dispatch.file_slices.size() - 1,
+    stats.executed_batches,
+    rows_read,
+    stats.output_rows,
+    dispatch.predicates.size(),
+    dispatch.string_predicates.size(),
+    join_filter ? "on " + join_filter->probe_column + ", in every request" : "NONE");
+}
+
 }  // namespace
 
 EspressoScanService::EspressoScanService(EspressoSettings const& settings)
@@ -140,7 +179,12 @@ std::unique_ptr<cudf::table> EspressoScanService::scan(espresso_v1222_scan_reque
   // The result stays ordered on the caller's stream, so the next scan may start while the GPU still
   // unpacks this one: the runtime reuses an output slot only after the caller's stream released it.
   std::lock_guard<std::mutex> lock(_scan_mutex);
-  return _scan_session->execute_scan(dispatch, rmm::cuda_stream_view{stream.get()}, mr);
+  auto table = _scan_session->execute_scan(dispatch, rmm::cuda_stream_view{stream.get()}, mr);
+  log_scan(request,
+           dispatch,
+           _scan_session->last_stats(),
+           rows_to_scan(dispatch, _cards->filesystem()));
+  return table;
 }
 
 }  // namespace sirius::flowcsd

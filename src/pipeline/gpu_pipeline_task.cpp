@@ -17,7 +17,6 @@
 #include "pipeline/gpu_pipeline_task.hpp"
 
 #include "cudf/cudf_utils.hpp"
-#include "flowcsd/espresso_v1222_bridge.hpp"
 #include "flowcsd/flowcsd_stats.hpp"
 #include "helper/cuda_launch_error.hpp"
 #include "late_mat/port_materialize.hpp"
@@ -259,9 +258,7 @@ std::unique_ptr<op::operator_data> run_one_operator(
   auto nvtx_label = std::format(
     "Pipeline {}: {} (id={})", pipeline->get_pipeline_id(), op.get_name(), op.get_operator_id());
   nvtx_scoped_range nvtx_range{nvtx_label.c_str()};
-  bool const async_espresso = flowcsd::espresso_v1222_enabled();
-  auto const start = async_espresso ? std::chrono::high_resolution_clock::time_point{}
-                                    : std::chrono::high_resolution_clock::now();
+  auto start = std::chrono::high_resolution_clock::now();
   // Keep the restored columns alive across the exception handler: they are the buffers the
   // operator reads when this is the far end of a deferral.
   std::unique_ptr<op::operator_data> materialized;
@@ -318,24 +315,17 @@ std::unique_ptr<op::operator_data> run_one_operator(
       cudaGetErrorString(sticky_err));
   }
 
-  std::string extra_info;
-  if (async_espresso) {
-    // Espresso v1222 Option A keeps consecutive micro-batch operators stream-ordered without
-    // paying a per-operator host telemetry sync.
-    extra_info = "execution mode: async micro-batch (stream.sync skipped)";
-  } else {
-    stream.sync();
-    auto end      = std::chrono::high_resolution_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
+  stream.sync();
+  auto end      = std::chrono::high_resolution_clock::now();
+  auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
 
-    auto peak_bytes = allocator ? allocator->get_peak_allocated_bytes(stream) : 0;
-    extra_info      = std::format(
-      "execution time: {:.2f} ms, "
-      "peak allocated: {} bytes ({:.2f} MB)",
-      duration.count() / 1000.0,
-      peak_bytes,
-      static_cast<double>(peak_bytes) / (1024.0 * 1024.0));
-  }
+  auto peak_bytes        = allocator ? allocator->get_peak_allocated_bytes(stream) : 0;
+  std::string extra_info = std::format(
+    "execution time: {:.2f} ms, "
+    "peak allocated: {} bytes ({:.2f} MB)",
+    duration.count() / 1000.0,
+    peak_bytes,
+    static_cast<double>(peak_bytes) / (1024.0 * 1024.0));
   log_operator_data(op, *operator_output_data, pipeline, task_id, "produced", extra_info);
 
   validate_operator_output_types(operator_output_data.get(), op);
@@ -706,12 +696,9 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
      }});
   try {
     local_state._input_data->prepare_for_processing(requested_memory_space, stream);
-    // Keep Espresso v1222 unpacked slot columns and BAR1 release kernels stream-ordered into compute_task.
-    if (!flowcsd::espresso_v1222_enabled()) {
-      // synchronizing here to ensure the timing collected by Quent and logging for preparing the task
-      // is accurate.
-      stream.sync();
-    }
+    // synchronizing here to ensure the timing collected by Quent and logging for preparing the task
+    // is accurate.
+    stream.sync();
   } catch (const rmm::out_of_memory& oom) {
     auto peak_bytes = allocator->get_peak_allocated_bytes(stream);
     std::optional<std::size_t> retry_requested_bytes;
