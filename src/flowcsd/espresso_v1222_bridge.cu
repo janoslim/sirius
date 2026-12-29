@@ -9,8 +9,8 @@
  * Output : Published 1 MiB JF_HASH v1 bitsets (Mode 1) or Mode 2 metadata descriptors.
  * Build  : Compiled into sirius_objects via src/flowcsd/CMakeLists.txt on mango inside Slurm.
  */
+#include "espresso_v1222/bloom_filter_builder.hpp"
 #include "espresso_v1222/like_program.hpp"
-#include "espresso_v1222/microbatch_column_builder.hpp"
 #include "flowcsd/espresso_v1222_bridge.hpp"
 
 #include <cudf/types.hpp>
@@ -78,11 +78,7 @@ std::shared_ptr<published_espresso_join_filter> build_espresso_join_filter(
     espresso::v1222::build_jf_bloom_filter_async(
       build_key_col,
       static_cast<std::uint64_t*>(bloom->data()),
-      espresso::v1222::BloomPartitionMode::BLOOM_PART_1MIB,
-      0u,
-      0u,
-      stream.get(),
-      true);
+      stream.get());
     entry->jf_bloom_1mib = std::move(bloom);
   }
   return entry;

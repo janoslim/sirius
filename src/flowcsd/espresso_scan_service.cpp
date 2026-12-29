@@ -1,7 +1,9 @@
 /** Implementation of EspressoScanService: life of the card session and request translation. */
 #include "flowcsd/espresso_scan_service.hpp"
 
+#include "espresso_v1222/card_controller.hpp"
 #include "espresso_v1222/gpu_filesystem.hpp"
+#include "espresso_v1222/live_card_session.hpp"
 #include "espresso_v1222/sirius_scan_session.hpp"
 #include "log/logging.hpp"
 
@@ -18,6 +20,14 @@ namespace sirius::flowcsd {
 namespace {
 
 namespace card = espresso::v1222;
+
+/// CUDA reads the settings that the cards need only once, at the first CUDA call of the process.
+/// That comes long before the cards are opened, so they are set when this library is loaded. With
+/// the cards off nothing changes, and Sirius runs as it does without this library.
+__attribute__((constructor)) void prepare_cuda_for_the_cards()
+{
+  if (espresso_v1222_enabled()) { card::prepare_cuda_for_resident_kernels(); }
+}
 
 std::unique_ptr<card::LiveSmartSsdSession> open_cards(EspressoSettings const& settings)
 {
@@ -87,14 +97,12 @@ std::vector<card::StringColumnPredicate> to_string_predicates(scan_row_condition
   return predicates;
 }
 
-card::PublishedJoinFilterView to_join_filter(espresso_v1222_probe_filter const& filter,
-                                             file_columns const& columns)
+card::JoinBloomFilter to_bloom_filter(espresso_v1222_probe_filter const& filter,
+                                      file_columns const& columns)
 {
-  card::PublishedJoinFilterView view;
-  view.mode              = card::JoinPushdownMode::BLOOM_ONE_PASS;
-  view.probe_key_col_idx = columns.index_of(filter.probe_column);
-  view.d_jf_bloom_1mib   = static_cast<std::uint64_t const*>(filter.bloom->jf_bloom_1mib->data());
-  return view;
+  return {.key_column = columns.index_of(filter.probe_column),
+          .d_image    = static_cast<std::uint8_t const*>(filter.bloom->jf_bloom_1mib->data()),
+          .image_id   = filter.bloom->publication_id};
 }
 
 card::ScanDispatchRequest to_dispatch_request(espresso_v1222_scan_request const& request,
@@ -109,9 +117,7 @@ card::ScanDispatchRequest to_dispatch_request(espresso_v1222_scan_request const&
   dispatch.projected_columns = request.projected_columns;
   dispatch.predicates        = to_number_predicates(row_filter.conditions, columns);
   dispatch.string_predicates = to_string_predicates(row_filter.conditions, columns);
-  if (row_filter.join_filter) {
-    dispatch.join_filters.push_back(to_join_filter(*row_filter.join_filter, columns));
-  }
+  if (row_filter.join_filter) { dispatch.bloom = to_bloom_filter(*row_filter.join_filter, columns); }
   return dispatch;
 }
 
@@ -145,7 +151,7 @@ void log_scan(espresso_v1222_scan_request const& request,
     "and {} string condition(s), join filter: {}",
     std::filesystem::path(dispatch.file_slices.front().file_path).filename().string(),
     dispatch.file_slices.size() - 1,
-    stats.executed_batches,
+    stats.cards.executed_requests,
     rows_read,
     stats.output_rows,
     dispatch.predicates.size(),
@@ -157,7 +163,7 @@ void log_scan(espresso_v1222_scan_request const& request,
 
 EspressoScanService::EspressoScanService(EspressoSettings const& settings)
   : _cards(open_cards(settings)),
-    _scan_session(std::make_unique<card::SiriusScanSession>(_cards.get()))
+    _scan_session(std::make_unique<card::SiriusScanSession>(_cards->card_access()))
 {
   register_espresso_v1222_scan_dispatcher(
     [this](espresso_v1222_scan_request const& request,
@@ -179,11 +185,9 @@ std::unique_ptr<cudf::table> EspressoScanService::scan(espresso_v1222_scan_reque
   // The result stays ordered on the caller's stream, so the next scan may start while the GPU still
   // unpacks this one: the runtime reuses an output slot only after the caller's stream released it.
   std::lock_guard<std::mutex> lock(_scan_mutex);
-  auto table = _scan_session->execute_scan(dispatch, rmm::cuda_stream_view{stream.get()}, mr);
-  log_scan(request,
-           dispatch,
-           _scan_session->last_stats(),
-           rows_to_scan(dispatch, _cards->filesystem()));
+  card::ScanSessionStats stats;
+  auto table = _scan_session->execute_scan(dispatch, rmm::cuda_stream_view{stream.get()}, mr, &stats);
+  log_scan(request, dispatch, stats, rows_to_scan(dispatch, _cards->filesystem()));
   return table;
 }
 

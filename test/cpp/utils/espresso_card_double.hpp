@@ -250,8 +250,7 @@ class espresso_card_double {
     auto const bloom      = to_host<std::uint64_t>(bloom_view, stream);
     std::vector<std::uint8_t> passes(keys.size());
     std::ranges::transform(keys, passes.begin(), [&](std::int64_t key) {
-      auto const place = card::jf_hash_lookup(
-        static_cast<std::uint64_t>(key), card::BloomPartitionMode::BLOOM_PART_1MIB, 0);
+      auto const place = card::jf_hash_lookup(static_cast<std::uint64_t>(key));
       return card::jf_word_passes(bloom[place.global_word], place.places) ? 1 : 0;
     });
     auto result = cudf::make_numeric_column(cudf::data_type{cudf::type_id::BOOL8},
