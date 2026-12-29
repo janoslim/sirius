@@ -20,10 +20,13 @@
  * @file espresso_card_double.hpp
  * @brief Stands in for the SmartSSD cards behind ESPRESSO_V1222_RUNTIME=1, without any card.
  *
- * Registers itself as the scan dispatcher and answers each request as the cards do: it reads the
- * requested row groups with cuDF, keeps the rows that pass every range, string condition, IS NOT
- * NULL test and the Bloom filter, asks a key-first read which of them to keep, and returns the
- * requested columns.
+ * Registers itself as the opener of scans and answers as the cards do: it reads the submitted row
+ * groups with cuDF, keeps the rows that pass every range, string condition, IS NOT NULL test and
+ * the Bloom filter, asks a key-first read which of them to keep, and returns the requested columns.
+ *
+ * It stands for eight cards. A file below a directory d0 to d7 belongs to that card, any other file
+ * to card 0. The cards finish their row groups in turn, one each, and take() gets them in this
+ * order, at most one from each card. So they come in another order than they were submitted in.
  */
 
 #include <cudf/binaryop.hpp>
@@ -38,6 +41,8 @@
 #include <cudf/unary.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
+#include <rmm/error.hpp>
+
 #include <cuda_runtime.h>
 
 #include <espresso_v1222/tile_contract.hpp>
@@ -45,12 +50,17 @@
 #include <util/env_guard.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -65,50 +75,67 @@ struct espresso_path_on {
 
 class espresso_card_double {
  public:
+  static constexpr std::size_t CARDS = 8;
+
   espresso_card_double()
   {
-    flowcsd::register_espresso_v1222_scan_dispatcher(
-      [this](auto const& request, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr) {
-        return answer(request, stream, mr);
-      });
+    flowcsd::register_espresso_v1222_scan_opener([this](auto const& request, auto /*mr*/) {
+      std::lock_guard<std::mutex> lock(_mutex);
+      scans.push_back({.request = request});
+      return std::make_unique<flow>(*this, scans.back());
+    });
   }
-  ~espresso_card_double() { flowcsd::register_espresso_v1222_scan_dispatcher({}); }
+  ~espresso_card_double() { flowcsd::register_espresso_v1222_scan_opener({}); }
   espresso_card_double(espresso_card_double const&)            = delete;
   espresso_card_double& operator=(espresso_card_double const&) = delete;
 
-  /// What the cards would return for @p request. Also notes it in `requests` and `rows`.
-  std::unique_ptr<cudf::table> answer(flowcsd::espresso_v1222_scan_request const& request,
-                                      ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
-  {
-    std::lock_guard<std::mutex> lock(_mutex);
-    requests.push_back(request);
-    rows.emplace_back();
-    std::vector<std::unique_ptr<cudf::table>> row_groups;
-    for (auto const& slice : request.file_slices) {
-      for (auto const row_group : slice.row_group_indices) {
-        row_groups.push_back(
-          answer_row_group(request, slice.file_path, static_cast<int>(row_group), stream, mr));
-      }
-    }
-    std::vector<cudf::table_view> views;
-    for (auto const& row_group : row_groups) {
-      views.push_back(row_group->view());
-    }
-    return cudf::concatenate(views, stream, mr);
-  }
-
-  /// What became of the rows of one request.
+  /// What became of the rows of one scan.
   struct row_counts {
     std::size_t in_row_groups = 0;
     std::size_t passed_cards  = 0;  ///< Conditions and the cards' Bloom filter
     std::size_t returned      = 0;  ///< Without a key-first read the same as passed_cards
   };
 
-  std::vector<flowcsd::espresso_v1222_scan_request> requests;
-  std::vector<row_counts> rows;  ///< Parallel to requests
+  /// The cards at one take().
+  struct cards_at_take {
+    std::size_t with_work           = 0;  ///< Cards that had a row group to read
+    std::size_t finished_row_groups = 0;  ///< Of the scan, before this take
+  };
+
+  struct scan {
+    flowcsd::espresso_v1222_scan_request request;
+    std::vector<flowcsd::espresso_v1222_file_slice> files;
+    row_counts rows;
+    std::vector<cards_at_take> takes;
+  };
+
+  /// The mean number of cards that had a row group to read, from the first take of @p one until
+  /// fewer row groups of the whole scan are left than there are cards.
+  static double mean_cards_with_work(scan const& one)
+  {
+    std::size_t row_groups = 0;
+    for (auto const& file : one.files) {
+      row_groups += file.row_group_indices.size();
+    }
+    std::size_t takes = 0;
+    std::size_t cards = 0;
+    for (auto const& take : one.takes) {
+      if (take.finished_row_groups + CARDS > row_groups) { break; }
+      ++takes;
+      cards += take.with_work;
+    }
+    return static_cast<double>(cards) / static_cast<double>(takes);
+  }
+
+  std::deque<scan> scans;  ///< In the order in which they were opened
   /// Rows that passed all other conditions and were dropped by a Bloom filter.
   std::size_t rows_dropped_by_join_filters = 0;
+  /// How long the cards take for one row group.
+  std::chrono::milliseconds time_per_row_group{0};
+  /// So many calls of take() from now on fail for lack of GPU memory.
+  std::size_t takes_without_memory = 0;
+  /// The next row group comes twice, as no card should do it.
+  bool repeats_a_row_group = false;
 
  private:
   using column_ptr = std::unique_ptr<cudf::column>;
@@ -133,18 +160,97 @@ class espresso_card_double {
     }
   };
 
-  std::unique_ptr<cudf::table> answer_row_group(flowcsd::espresso_v1222_scan_request const& request,
+  class flow final : public flowcsd::espresso_v1222_scan_flow {
+   public:
+    flow(espresso_card_double& cards, scan& one) : _cards(cards), _scan(one) {}
+
+    std::vector<std::uint32_t> submit(
+      std::vector<flowcsd::espresso_v1222_file_slice> const& files) override
+    {
+      std::vector<std::uint32_t> row_groups;
+      for (auto const& file : files) {
+        _scan.files.push_back(file);
+        for (auto const row_group : file.row_group_indices) {
+          _waiting[card_of(file.file_path)].push_back({_submitted++, file.file_path, row_group});
+        }
+        row_groups.push_back(static_cast<std::uint32_t>(file.row_group_indices.size()));
+      }
+      return row_groups;
+    }
+
+    flowcsd::espresso_v1222_scan_batch take(std::size_t max_row_groups,
+                                            std::size_t /*target_bytes*/,
+                                            ::cuda::stream_ref stream,
+                                            rmm::device_async_resource_ref mr) override
+    {
+      std::this_thread::sleep_for(_cards.time_per_row_group);
+      std::lock_guard<std::mutex> lock(_cards._mutex);
+      if (_cards.takes_without_memory > 0) {
+        --_cards.takes_without_memory;
+        throw rmm::out_of_memory("espresso_card_double: no memory for a result");
+      }
+      auto const with_work =
+        std::ranges::count_if(_waiting, [](auto const& row_groups) { return !row_groups.empty(); });
+      _scan.takes.push_back({static_cast<std::size_t>(with_work), _finished});
+
+      flowcsd::espresso_v1222_scan_batch batch;
+      std::vector<std::unique_ptr<cudf::table>> tables;
+      for (std::size_t i = 0; i < CARDS && tables.size() < max_row_groups; ++i) {
+        auto& row_groups = _waiting[_next_card];
+        _next_card       = (_next_card + 1) % CARDS;
+        if (row_groups.empty()) { continue; }
+        auto const [number, path, row_group] = row_groups.front();
+        if (!std::exchange(_cards.repeats_a_row_group, false)) { row_groups.pop_front(); }
+        batch.finished_row_groups.push_back(number);
+        tables.push_back(_cards.answer_row_group(
+          _scan, path, static_cast<cudf::size_type>(row_group), stream, mr));
+      }
+      if (tables.empty()) { throw std::runtime_error("espresso_card_double: no row group left"); }
+      std::vector<cudf::table_view> views;
+      for (auto const& table : tables) {
+        views.push_back(table->view());
+      }
+      batch.rows = cudf::concatenate(views, stream, mr);
+      _finished += tables.size();
+      return batch;
+    }
+
+   private:
+    struct waiting_row_group {
+      std::size_t number;
+      std::string path;
+      std::uint32_t row_group;
+    };
+
+    static std::size_t card_of(std::string const& path)
+    {
+      for (std::size_t card = 0; card < CARDS; ++card) {
+        if (path.find("/d" + std::to_string(card) + "/") != std::string::npos) { return card; }
+      }
+      return 0;
+    }
+
+    espresso_card_double& _cards;
+    scan& _scan;
+    std::array<std::deque<waiting_row_group>, CARDS> _waiting;
+    std::size_t _next_card = 0;
+    std::size_t _submitted = 0;
+    std::size_t _finished  = 0;
+  };
+
+  std::unique_ptr<cudf::table> answer_row_group(scan& one,
                                                 std::string const& path,
                                                 cudf::size_type row_group,
                                                 ::cuda::stream_ref stream,
                                                 rmm::device_async_resource_ref mr)
   {
-    auto const file = read(request, path, row_group, stream, mr);
-    auto const pass = passing_rows(request.row_filter, file, stream, mr);
+    auto const& request = one.request;
+    auto const file     = read(request, path, row_group, stream, mr);
+    auto const pass     = passing_rows(request.row_filter, file, stream, mr);
     auto passed =
       cudf::apply_boolean_mask(file.select(request.projected_columns), *pass, stream, mr);
-    rows.back().in_row_groups += file.table->num_rows();
-    rows.back().passed_cards += passed->num_rows();
+    one.rows.in_row_groups += file.table->num_rows();
+    one.rows.passed_cards += passed->num_rows();
     if (request.key_first && passed->num_rows() > 0) {
       file_rows const left{.names = request.projected_columns, .table = std::move(passed)};
       auto const keep =
@@ -154,7 +260,7 @@ class espresso_card_double {
       }
       passed = cudf::apply_boolean_mask(left.table->view(), *keep, stream, mr);
     }
-    rows.back().returned += passed->num_rows();
+    one.rows.returned += passed->num_rows();
     return passed;
   }
 

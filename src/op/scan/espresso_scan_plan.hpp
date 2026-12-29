@@ -15,19 +15,12 @@
 #include "op/scan/scan_filter_analysis.hpp"
 #include "op/scan/scan_plan.hpp"
 
-#include <cstddef>
 #include <string>
 #include <vector>
 
 namespace sirius::op::scan {
 
 class parquet_ingestible_table_info;
-
-/// Limits of one split, that is, of one scan request to the cards. Eight cards with two result
-/// slots each can hold 16 row groups at a time, so more would only wait. The second limit is the
-/// estimated GPU memory for decoding the split; it keeps the tables that one task holds small.
-constexpr std::size_t ESPRESSO_MAX_ROW_GROUPS_PER_SPLIT    = 16;
-constexpr std::size_t ESPRESSO_MAX_WORKING_BYTES_PER_SPLIT = 256ULL << 20;
 
 struct espresso_scan_plan {
   /// The cards return only rows that pass all of these.

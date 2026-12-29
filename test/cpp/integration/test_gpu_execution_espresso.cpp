@@ -26,6 +26,7 @@
 #include <utils/tpch_queries.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <string>
 
@@ -50,7 +51,7 @@ class espresso_query_fixture : public sirius::test::GpuExecutionFixture {
   {
     for (auto const& query : sirius::test::kTpchQueries) {
       INFO("TPC-H Q" << query.number);
-      auto const requests_before = cards.requests.size();
+      auto const scans_before = cards.scans.size();
       // Q1 averages doubles; every other answer must agree exactly.
       auto const sql = query.sql();
       if (query.float_tolerance) {
@@ -58,14 +59,14 @@ class espresso_query_fixture : public sirius::test::GpuExecutionFixture {
       } else {
         compare_gpu_vs_cpu(sql);
       }
-      CHECK(cards.requests.size() > requests_before);
+      CHECK(cards.scans.size() > scans_before);
     }
   }
 
   [[nodiscard]] std::size_t scans_with_keys_first() const
   {
     return static_cast<std::size_t>(std::ranges::count_if(
-      cards.requests, [](auto const& request) { return request.key_first.has_value(); }));
+      cards.scans, [](auto const& scan) { return scan.request.key_first.has_value(); }));
   }
 
   sirius::test::espresso_card_double cards;
@@ -110,9 +111,41 @@ TEST_CASE_METHOD(espresso_query_fixture,
                             ") d ON f.k = d.k WHERE d.kind < 2";
   auto const* const joins = GENERATE("small", "small_and_large");
   INFO("ESPRESSO_V1222_JOIN_FILTERS=" << joins);
+  run_ok("SET scan_task_batch_size = 33554432");  // so that the scan has more than its first split
   sirius::util::env_guard const setting("ESPRESSO_V1222_JOIN_FILTERS", joins);
   compare_gpu_vs_cpu(query);
   CHECK((scans_with_keys_first() > 0) == (std::string(joins) == "small_and_large"));
+}
+
+TEST_CASE_METHOD(espresso_query_fixture,
+                 "Espresso path keeps all cards at work while a scan goes on",
+                 "[integration][espresso_v1222]")
+{
+  constexpr int FILES         = 160;
+  constexpr int ROWS_PER_FILE = 4 * 122'880;  // four row groups
+  sirius::test::scratch_dir const directory("espresso_all_cards");
+  std::string files;
+  for (int file = 0; file < FILES; ++file) {
+    auto const card = "d" + std::to_string(file % 8);
+    std::filesystem::create_directories(directory.path() / card);
+    auto const name = card + "/lineitem-" + std::to_string(file) + ".parquet";
+    run_ok("COPY (SELECT i AS k, i % 1000 AS price, i % 7 AS kind FROM range(" +
+           std::to_string(file * ROWS_PER_FILE) + ", " +
+           std::to_string((file + 1) * ROWS_PER_FILE) + ") t(i)) TO " +
+           directory.file_literal(name) + " (FORMAT PARQUET)");
+    files += (file == 0 ? "" : ", ") + directory.file_literal(name);
+  }
+  run_ok("SET scan_task_batch_size = 33554432");
+  cards.time_per_row_group = std::chrono::milliseconds(5);
+  compare_gpu_vs_cpu("SELECT kind, count(*), sum(k), sum(price) FROM read_parquet([" + files +
+                     "]) WHERE price < 900 GROUP BY kind ORDER BY kind");
+
+  auto const largest =
+    std::ranges::max_element(cards.scans, {}, [](auto const& scan) { return scan.files.size(); });
+  REQUIRE(largest != cards.scans.end());
+  INFO(cards.scans.size() << " scan(s), the largest has " << largest->files.size() << " files and "
+                          << largest->takes.size() << " takes");
+  CHECK(cards.mean_cards_with_work(*largest) >= 7.5);
 }
 
 TEST_CASE_METHOD(espresso_query_fixture,

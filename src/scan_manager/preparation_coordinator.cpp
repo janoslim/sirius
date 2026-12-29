@@ -759,7 +759,9 @@ void preparation_coordinator::add_sources(std::vector<source> sources,
     auto cap = s.coalescer->target_batch_bytes();
     state_->sources.push_back({std::move(s), output});
     auto& registered        = state_->sources.back();
-    registered.window_bytes = cap * state_->options.lookahead_batches;
+    registered.window_bytes = registered.hooks.coalescer->prepares_whole_scan()
+                                ? std::numeric_limits<size_t>::max()
+                                : cap * state_->options.lookahead_batches;
     registered.asynchronous = registered.hooks.coalescer->asynchronous_preparation();
     if (!state_->metadata_domains.empty())
       registered.domain =

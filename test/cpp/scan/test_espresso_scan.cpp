@@ -22,6 +22,10 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/error.hpp>
+
+#include <cuda_runtime.h>
+
 #include <catch.hpp>
 #include <duckdb.hpp>
 #include <flowcsd/espresso_scan_request.hpp>
@@ -35,7 +39,12 @@
 #include <utils/parquet_fixture_utils.hpp>
 #include <utils/table_filter_test_utils.hpp>
 
+#include <algorithm>
+#include <filesystem>
+#include <functional>
+#include <iterator>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -223,33 +232,44 @@ namespace {
 
 constexpr int ROWS_PER_ROW_GROUP = 122'880;  // as DuckDB writes them
 
+/// Of a row group with @p columns BIGINT columns, once decoded.
+constexpr std::size_t bytes_of_row_group(std::size_t columns)
+{
+  return columns * ROWS_PER_ROW_GROUP * sizeof(std::int64_t);
+}
+
 /// Writes the test table and runs one scan as the scan operator does. The table has
-/// key = other_day = 0, 1, 2, ..., ship_day = key % 100, and note = 'a' or 'z' by turns.
+/// key = other_day = 0, 1, 2, ..., ship_day = key % 100, and note = 'a' or 'z' by turns. It is one
+/// file, or several that are spread over the eight cards of the double.
 class card_scan_fixture {
   // First, so that it is destroyed last: the requests that `cards` keeps own filters in GPU memory.
   std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> _memory;
 
  public:
-  card_scan_fixture()
-    : _memory(sirius::test::operator_utils::initialize_memory_manager()),
-      _path(_directory.file("table.parquet"))
+  card_scan_fixture() : _memory(sirius::test::operator_utils::initialize_memory_manager())
   {
     write_table(1'000);
   }
 
-  /// Replaces the table by one of @p rows rows.
-  void write_table(std::int64_t rows)
+  /// Replaces the table by one of @p rows rows in each of @p files files.
+  void write_table(std::int64_t rows, int files = 1)
   {
     sirius::test::scoped_sirius_disable disable_guard;
     duckdb::DuckDB db(nullptr);
     duckdb::Connection connection(db);
-    auto const written = connection.Query(
-      "COPY (SELECT i AS key, i % 100 AS ship_day, CASE WHEN i % 2 = 0 THEN 'a' ELSE 'z' END AS "
-      "note, "
-      "i AS other_day FROM range(" +
-      std::to_string(rows) + ") t(i)) TO " + sirius::test::sql_literal(_path) +
-      " (FORMAT PARQUET)");
-    REQUIRE_FALSE(written->HasError());
+    _paths.clear();
+    for (int file = 0; file < files; ++file) {
+      auto const card = "d" + std::to_string(file % 8);
+      std::filesystem::create_directories(_directory.path() / card);
+      _paths.push_back(_directory.file(card + "/table-" + std::to_string(file) + ".parquet"));
+      auto const written = connection.Query(
+        "COPY (SELECT i AS key, i % 100 AS ship_day, CASE WHEN i % 2 = 0 THEN 'a' ELSE 'z' END AS "
+        "note, "
+        "i AS other_day FROM range(" +
+        std::to_string(file * rows) + ", " + std::to_string((file + 1) * rows) + ") t(i)) TO " +
+        sirius::test::sql_literal(_paths.back()) + " (FORMAT PARQUET)");
+      REQUIRE_FALSE(written->HasError());
+    }
   }
 
   struct outcome {
@@ -265,25 +285,44 @@ class card_scan_fixture {
     return std::move(outcomes.front());
   }
 
-  /// The splits of the scan, one after the other.
-  std::vector<outcome> run_splits(std::unique_ptr<scan::parquet_ingestible_table_info> info)
+  /// The splits of the scan, one after the other. @p before_split is called with the number of the
+  /// split before each attempt of its task.
+  std::vector<outcome> run_splits(
+    std::unique_ptr<scan::parquet_ingestible_table_info> info,
+    int attempts                                  = 1,
+    std::function<void(std::size_t)> before_split = [](std::size_t) {})
   {
-    info->resolved_file_paths = {_path};
+    info->resolved_file_paths = _paths;
     auto ingestible           = scan::make_ingestible(std::move(info));
     auto const ioctx          = sirius::test::make_test_local_ioctx();
-    auto file                 = ingestible->next_split_provider(
-      [ioctx](std::string_view) -> std::shared_ptr<cucascade::io::ioctx> { return ioctx; })({});
-    auto coalescer = ingestible->create_batch_coalescer();
-    auto splits    = coalescer->push(std::move(file));
-    for (auto& split : coalescer->flush()) {
-      splits.push_back(std::move(split));
+    auto coalescer            = ingestible->create_batch_coalescer();
+    std::vector<std::unique_ptr<scan::scan_info>> splits;
+    auto const keep = [&](std::vector<std::unique_ptr<scan::scan_info>> more) {
+      std::ranges::move(more, std::back_inserter(splits));
+    };
+    for (std::size_t file = 0; file < _paths.size(); ++file) {
+      keep(coalescer->push(ingestible->next_split_provider(
+        [ioctx](std::string_view) -> std::shared_ptr<cucascade::io::ioctx> { return ioctx; })({})));
     }
+    keep(coalescer->flush());
 
-    auto& space = *_memory->get_memory_space(cucascade::memory::Tier::GPU, 0);
+    auto& space            = *_memory->get_memory_space(cucascade::memory::Tier::GPU, 0);
+    auto const materialize = [&](scan::scan_info const& split) {
+      return ingestible->materialize_metadata_to_table(
+        split, space, _stream, /*like_swar_fastpath=*/false, nullptr);
+    };
     std::vector<outcome> outcomes;
-    for (auto const& split : splits) {
-      auto rows = ingestible->materialize_metadata_to_table(
-        *split, space, _stream, /*like_swar_fastpath=*/false, nullptr);
+    for (std::size_t number = 0; number < splits.size(); ++number) {
+      auto const& split = splits[number];
+      for (int failed = 0; failed + 1 < attempts; ++failed) {
+        before_split(number);
+        try {
+          (void)materialize(*split);  // the operator fails after this, and the rows are gone
+        } catch (rmm::out_of_memory const&) {
+        }
+      }
+      before_split(number);
+      auto rows        = materialize(*split);
       auto const state = rows.state;
       auto output      = state == filter_state::ROW_FILTERED_AND_PROJECTED
                            ? rows.table.release(_stream, space.get_default_allocator())
@@ -300,7 +339,7 @@ class card_scan_fixture {
  private:
   sirius::test::espresso_path_on _path_on;
   sirius::test::scratch_dir _directory{"espresso_scan"};
-  std::string _path;
+  std::vector<std::string> _paths;
   rmm::cuda_stream _stream;
 };
 
@@ -313,8 +352,8 @@ TEST_CASE_METHOD(card_scan_fixture,
   auto info = scan_of({KEY, SHIP_DAY}, 1);
   add_day_filter(*info, 10);
   auto const result = run(std::move(info));
-  REQUIRE(cards.requests.size() == 1);
-  CHECK(cards.requests[0].projected_columns == strings{"key"});
+  REQUIRE(cards.scans.size() == 1);
+  CHECK(cards.scans[0].request.projected_columns == strings{"key"});
   CHECK(result.state == filter_state::ROW_FILTERED_AND_PROJECTED);
   CHECK(result.output->num_columns() == 1);
   CHECK(result.output->num_rows() == 100);  // 10 of 100 days
@@ -328,8 +367,8 @@ TEST_CASE_METHOD(card_scan_fixture,
   add_day_filter(*info, 10);
   add_note_filter(*info);
   auto const result = run(std::move(info));
-  REQUIRE(cards.requests.size() == 1);
-  CHECK(cards.requests[0].projected_columns == strings{"key", "note"});
+  REQUIRE(cards.scans.size() == 1);
+  CHECK(cards.scans[0].request.projected_columns == strings{"key", "note"});
   CHECK(result.output->num_columns() == 1);
   CHECK(result.output->num_rows() == 50);  // every second row of those 10 days
 }
@@ -352,6 +391,7 @@ std::unique_ptr<scan::parquet_ingestible_table_info> scan_behind_join_filter()
     300, cudf::numeric_scalar<std::int64_t>(0), cudf::numeric_scalar<std::int64_t>(10'000));
   auto join_filters = std::make_shared<sirius::op::sirius_dynamic_filter_set>();
   auto producer     = join_filters->register_producer({1});
+  join_filters->freeze_registration();
   REQUIRE(producer.push_filter(
     1,
     std::make_shared<sirius::op::sirius_dynamic_in_list_filter>(
@@ -381,9 +421,9 @@ TEST_CASE_METHOD(card_scan_fixture,
   REQUIRE(producer.push_filter(0, filter));
 
   auto const result = run(std::move(info));
-  REQUIRE(cards.requests.size() == 1);
-  REQUIRE(cards.requests[0].file_slices.size() == 1);
-  CHECK(cards.requests[0].file_slices[0].row_group_indices == std::vector<std::uint32_t>{2});
+  REQUIRE(cards.scans.size() == 1);
+  REQUIRE(cards.scans[0].files.size() == 1);
+  CHECK(cards.scans[0].files[0].row_group_indices == std::vector<std::uint32_t>{2});
   CHECK(result.output->num_rows() == ROWS_PER_ROW_GROUP);  // the join tests the keys themselves
 }
 
@@ -392,23 +432,30 @@ TEST_CASE_METHOD(
   "Espresso scan: once a join filter has been seen to drop rows, its keys come first",
   "[scan][espresso_v1222]")
 {
-  constexpr int ROW_GROUPS = scan::ESPRESSO_MAX_ROW_GROUPS_PER_SPLIT + 4;
-  write_table(ROW_GROUPS * ROWS_PER_ROW_GROUP);
-  auto const results = run_splits(scan_behind_join_filter());
+  constexpr std::int64_t ROWS = 20 * ROWS_PER_ROW_GROUP;
+  write_table(ROWS);
+  auto info                    = scan_behind_join_filter();
+  info->approximate_batch_size = 12 * bytes_of_row_group(3);
+  auto const results           = run_splits(std::move(info));
   REQUIRE(results.size() == 2);
+  REQUIRE(cards.scans.size() == 2);
 
-  // The first split is read at once and counted. The operator behind the scan filters it.
-  CHECK_FALSE(cards.requests[0].key_first);
-  CHECK(cards.rows[0].returned == cards.rows[0].passed_cards);
-  CHECK(results[0].output->num_rows() == cards.rows[0].passed_cards);
+  // The first split is read alone and at once, and counted. The operator behind the scan filters
+  // it.
+  CHECK_FALSE(cards.scans[0].request.key_first);
+  CHECK(cards.scans[0].rows.returned == cards.scans[0].rows.passed_cards);
+  CHECK(results[0].output->num_rows() == cards.scans[0].rows.passed_cards);
 
-  REQUIRE(cards.requests[1].key_first);
-  CHECK(cards.requests[1].key_first->key_columns == strings{"key"});
-  CHECK(cards.requests[1].projected_columns == strings{"other_day", "key", "ship_day"});
-  CHECK(cards.rows[1].passed_cards == 442'360);  // ship_day < 90, keys from 1,966,080 on
-  CHECK(cards.rows[1].returned == 49);           // 1,970,000 to 2,450,000
+  auto const first_key = static_cast<std::int64_t>(cards.scans[0].rows.in_row_groups);
+  REQUIRE(cards.scans[1].request.key_first);
+  CHECK(cards.scans[1].request.key_first->key_columns == strings{"key"});
+  CHECK(cards.scans[1].request.projected_columns == strings{"other_day", "key", "ship_day"});
+  CHECK(cards.scans[1].rows.passed_cards > 100'000);  // ship_day < 90
+  // The build side has every key that is a multiple of 10'000.
+  auto const partners = (ROWS - 1) / 10'000 - (first_key - 1) / 10'000;
+  CHECK(cards.scans[1].rows.returned == partners);
   CHECK(results[1].output->num_columns() == 3);
-  CHECK(results[1].output->num_rows() == 49);
+  CHECK(results[1].output->num_rows() == partners);
 }
 
 TEST_CASE_METHOD(card_scan_fixture,
@@ -417,9 +464,112 @@ TEST_CASE_METHOD(card_scan_fixture,
 {
   sirius::util::env_guard const setting("ESPRESSO_V1222_JOIN_FILTERS", "small");
   auto const result = run(scan_behind_join_filter());
-  REQUIRE(cards.requests.size() == 1);
-  CHECK_FALSE(cards.requests[0].key_first);
+  REQUIRE(cards.scans.size() == 1);
+  CHECK_FALSE(cards.scans[0].request.key_first);
   CHECK(result.output->num_rows() == 900);  // ship_day < 90
+}
+
+namespace {
+
+/// The first column of all @p results, sorted.
+std::vector<std::int64_t> sorted_keys(std::vector<card_scan_fixture::outcome> const& results)
+{
+  std::vector<std::int64_t> keys;
+  for (auto const& result : results) {
+    auto const column = result.output->view().column(0);
+    auto const first  = keys.size();
+    keys.resize(first + column.size());
+    REQUIRE(cudaMemcpy(keys.data() + first,
+                       column.data<std::int64_t>(),
+                       column.size() * sizeof(std::int64_t),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+  }
+  std::ranges::sort(keys);
+  return keys;
+}
+
+/// 0, 1, 2, ..., @p rows - 1: no row is missing, and none comes twice.
+bool are_all_keys_once(std::vector<std::int64_t> const& keys, std::int64_t rows)
+{
+  std::vector<std::int64_t> expected(rows);
+  std::iota(expected.begin(), expected.end(), 0);
+  return keys == expected;
+}
+
+constexpr int FILES             = 24;  // three per card
+constexpr int ROWS_OF_ALL_FILES = FILES * ROWS_PER_ROW_GROUP;
+
+}  // namespace
+
+TEST_CASE_METHOD(card_scan_fixture,
+                 "Espresso scan: all cards have work until the last files",
+                 "[scan][espresso_v1222]")
+{
+  write_table(ROWS_PER_ROW_GROUP, FILES);
+  auto info                    = scan_of({KEY}, 1);
+  info->approximate_batch_size = 2 * bytes_of_row_group(1);
+  auto const results           = run_splits(std::move(info));
+
+  CHECK(results.size() >= FILES / 2);  // a split has the files of one or two cards
+  REQUIRE(cards.scans.size() == 1);
+  CHECK(cards.scans[0].files.size() == FILES);
+  CHECK(cards.mean_cards_with_work(cards.scans[0]) >= 7.5);
+  CHECK(are_all_keys_once(sorted_keys(results), ROWS_OF_ALL_FILES));
+}
+
+TEST_CASE_METHOD(card_scan_fixture,
+                 "Espresso scan: a task that runs again loses no row and brings none twice",
+                 "[scan][espresso_v1222]")
+{
+  write_table(ROWS_PER_ROW_GROUP, FILES);
+  auto info                    = scan_of({KEY}, 1);
+  info->approximate_batch_size = 5 * bytes_of_row_group(1);
+  SECTION("because an operator after the scan failed")
+  {
+    auto const results = run_splits(std::move(info), 2);
+    CHECK(cards.scans[0].rows.in_row_groups > ROWS_OF_ALL_FILES);  // some were read again
+    CHECK(are_all_keys_once(sorted_keys(results), ROWS_OF_ALL_FILES));
+  }
+  SECTION("because the scan itself found no memory")
+  {
+    auto const no_memory = [&, attempt = 0](std::size_t) mutable {
+      cards.takes_without_memory = attempt++ % 2 == 0 ? 1 : 0;
+    };
+    auto const results = run_splits(std::move(info), 2, no_memory);
+    CHECK(are_all_keys_once(sorted_keys(results), ROWS_OF_ALL_FILES));
+  }
+}
+
+TEST_CASE_METHOD(card_scan_fixture,
+                 "Espresso scan: a row group that comes twice is an error",
+                 "[scan][espresso_v1222]")
+{
+  write_table(ROWS_PER_ROW_GROUP, FILES);
+  cards.repeats_a_row_group = true;
+  CHECK_THROWS_WITH(run_splits(scan_of({KEY}, 1)),
+                    Catch::Matchers::ContainsSubstring("which nobody waits for"));
+}
+
+TEST_CASE_METHOD(card_scan_fixture,
+                 "Espresso scan: before the last join filter has come a task reads only its split",
+                 "[scan][espresso_v1222]")
+{
+  write_table(ROWS_PER_ROW_GROUP, FILES);
+  auto info                    = scan_of({KEY}, 1);
+  info->approximate_batch_size = 2 * bytes_of_row_group(1);
+  info->sirius_dynamic_filters = std::make_shared<sirius::op::sirius_dynamic_filter_set>();
+  auto producer                = info->sirius_dynamic_filters->register_producer({0});
+  info->sirius_dynamic_filters->freeze_registration();
+
+  constexpr std::size_t FIRST_WITH_FILTER = 2;
+  auto const results                      = run_splits(std::move(info), 1, [&](std::size_t split) {
+    if (split == FIRST_WITH_FILTER) { producer.finish(); }
+  });
+  REQUIRE(cards.scans.size() == FIRST_WITH_FILTER + 1);
+  CHECK(cards.scans[0].files.size() <= 2);
+  CHECK(cards.scans[1].files.size() <= 2);
+  CHECK(cards.mean_cards_with_work(cards.scans[2]) >= 7.5);
+  CHECK(are_all_keys_once(sorted_keys(results), ROWS_OF_ALL_FILES));
 }
 
 TEST_CASE_METHOD(card_scan_fixture,
@@ -429,7 +579,7 @@ TEST_CASE_METHOD(card_scan_fixture,
   auto info = scan_of({KEY, NOTE}, 1);
   info->table_filters->PushFilter(duckdb::ProjectionIndex(NOTE), ilike_filter("A"));
   auto const result = run(std::move(info));
-  REQUIRE(cards.requests.size() == 1);
-  CHECK(cards.requests[0].projected_columns == strings{"key"});
+  REQUIRE(cards.scans.size() == 1);
+  CHECK(cards.scans[0].request.projected_columns == strings{"key"});
   CHECK(result.output->num_rows() == 500);
 }

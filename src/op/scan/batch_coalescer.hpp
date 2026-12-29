@@ -40,6 +40,9 @@ class batch_coalescer {
  public:
   // Opt in only when all coalescer operations and retained inputs are thread-neutral.
   virtual bool asynchronous_preparation() const noexcept { return false; }
+  // Whether to make the batches of the whole scan as soon as possible instead of a few ahead. Only
+  // for batches that hold no data yet.
+  virtual bool prepares_whole_scan() const noexcept { return false; }
   using clock = std::chrono::steady_clock;
   virtual std::size_t target_batch_bytes() const noexcept { return 0; }
   // Same byte accounting as target_batch_bytes(), for the current accumulator only.

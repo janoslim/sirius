@@ -6,13 +6,19 @@
 #include "espresso_v1222/sirius_scan_session.hpp"
 #include "flowcsd/espresso_stage_log.hpp"
 #include "log/logging.hpp"
+#include "telemetry/nvtx.hpp"
 
-#include <nvtx3/nvtx3.hpp>
-
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
-#include <mutex>
 #include <optional>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace sirius::flowcsd {
 
@@ -41,12 +47,11 @@ std::unique_ptr<EspressoStageLog> open_stage_log(std::string const& path)
   return path.empty() ? nullptr : std::make_unique<EspressoStageLog>(path);
 }
 
-std::vector<card::ScanFileSlice> to_file_slices(espresso_v1222_scan_request const& request)
+std::vector<card::ScanFileSlice> to_file_slices(std::vector<espresso_v1222_file_slice> const& files)
 {
   std::vector<card::ScanFileSlice> slices;
-  slices.reserve(request.file_slices.size());
-  for (auto const& slice : request.file_slices) {
-    slices.push_back({slice.file_path, slice.row_group_indices});
+  for (auto const& file : files) {
+    slices.push_back({file.file_path, file.row_group_indices});
   }
   return slices;
 }
@@ -95,10 +100,11 @@ std::optional<card::NamedKeyFirstRead> to_key_first_read(
     }};
 }
 
-card::ScanDispatchRequest to_dispatch_request(espresso_v1222_scan_request const& request)
+card::ScanDispatchRequest to_dispatch_request(espresso_v1222_scan_request const& request,
+                                              std::vector<espresso_v1222_file_slice> const& files)
 {
   card::ScanDispatchRequest dispatch;
-  dispatch.file_slices       = to_file_slices(request);
+  dispatch.file_slices       = to_file_slices(files);
   dispatch.projected_columns = request.projected_columns;
   dispatch.predicates        = to_number_predicates(request.row_filter.conditions);
   dispatch.string_predicates = to_string_predicates(request.row_filter.conditions);
@@ -107,76 +113,150 @@ card::ScanDispatchRequest to_dispatch_request(espresso_v1222_scan_request const&
   return dispatch;
 }
 
-/// One line per scan. Whether a join filter reached the cards shows nowhere else: without it the
-/// answer is right as well, only slower.
-void log_scan(espresso_v1222_scan_request const& request, card::ScanSessionStats const& stats)
+std::size_t number_of_cards(card::CardScanStats const& stats)
 {
-  auto const& conditions = request.row_filter.conditions;
-  SIRIUS_LOG_INFO(
-    "[EspressoScanService] scan of {} (+{} files): {} request(s), {} bytes from the cards, {} rows "
-    "out, {} number, {} not-NULL and {} string condition(s)",
-    std::filesystem::path(request.file_slices.front().file_path).filename().string(),
-    request.file_slices.size() - 1,
-    stats.cards.executed_requests,
-    stats.cards.transferred_bytes,
-    stats.output_rows,
-    conditions.number_ranges.size(),
-    conditions.not_null_columns.size(),
-    conditions.string_matches.size());
-  if (auto const& filter = request.row_filter.join_filter) {
-    SIRIUS_LOG_INFO("[EspressoScanService]   join filter of {} keys on {}",
-                    filter->bloom->valid_build_keys,
-                    filter->probe_column);
+  std::set<std::uint32_t> cards;
+  for (auto const& request : stats.requests) {
+    cards.insert(request.card_id);
   }
-  if (request.key_first) {
-    SIRIUS_LOG_INFO(
-      "[EspressoScanService]   {} read first: {} rows passed the cards, {} of them the GPU, {} "
-      "second request(s)",
-      request.key_first->key_columns.front(),
-      stats.two_step.passed_rows,
-      stats.two_step.surviving_rows,
-      stats.two_step.second_requests);
-  }
+  return cards.size();
 }
+
+/// A scan on the real cards.
+class card_scan_flow final : public espresso_v1222_scan_flow {
+ public:
+  card_scan_flow(EspressoOpenScans& open_scans,
+                 card::SiriusScanSession& session,
+                 EspressoStageLog* stage_log,
+                 ::cuda::stream_ref stream,
+                 espresso_v1222_scan_request request,
+                 rmm::device_async_resource_ref mr)
+    : _open_scan(open_scans),
+      _session(session),
+      _stage_log(stage_log),
+      _stream(stream),
+      _request(std::move(request)),
+      _mr(mr)
+  {
+  }
+
+  ~card_scan_flow() override
+  {
+    if (!_flow) { return; }
+    try {
+      auto const stats = _flow->stats();
+      log_scan(stats);
+      if (_stage_log) { _stage_log->append(stats.cards.requests); }
+    } catch (std::exception const& error) {
+      SIRIUS_LOG_ERROR("[EspressoScanService] the record of a scan is lost: {}", error.what());
+    }
+  }
+
+  std::vector<std::uint32_t> submit(std::vector<espresso_v1222_file_slice> const& files) override
+  {
+    if (_flow) {
+      _flow->submit(to_file_slices(files));
+    } else {
+      _flow       = _session.open_flow(to_dispatch_request(_request, files), _stream, _mr);
+      _first_file = files.front().file_path;
+    }
+    _files += files.size();
+    auto const row_groups = _flow->row_groups_to_read();
+    return {row_groups.end() - static_cast<std::ptrdiff_t>(files.size()), row_groups.end()};
+  }
+
+  espresso_v1222_scan_batch take(std::size_t max_row_groups,
+                                 std::size_t target_bytes,
+                                 ::cuda::stream_ref stream,
+                                 rmm::device_async_resource_ref mr) override
+  {
+    // Named for the GPU profiler: it tells which kernels unpack results of the cards.
+    nvtx_scoped_range nvtx_range{"EspressoScanService::take"};
+    auto batch = _flow->take(target_bytes, stream, mr, max_row_groups);
+    if (!batch) {
+      throw std::runtime_error(
+        "[EspressoScanService] the cards have no row group left, but one is missing");
+    }
+    return {std::move(batch->table), std::move(batch->finished_row_groups)};
+  }
+
+ private:
+  /// Whether a join filter reached the cards shows nowhere else: without it the answer is right as
+  /// well, only slower. The same is true for the number of cards that had work.
+  void log_scan(card::ScanSessionStats const& stats) const
+  {
+    auto const& conditions = _request.row_filter.conditions;
+    SIRIUS_LOG_INFO(
+      "[EspressoScanService] scan of {} (+{} files): {} request(s) on {} card(s) in {} ms, {} "
+      "repeated, {} bytes from the cards, {} rows out, {} number, {} not-NULL and {} string "
+      "condition(s)",
+      std::filesystem::path(_first_file).filename().string(),
+      _files - 1,
+      stats.cards.executed_requests,
+      number_of_cards(stats.cards),
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                            _begin)
+        .count(),
+      stats.cards.repeated_requests,
+      stats.cards.transferred_bytes,
+      stats.output_rows,
+      conditions.number_ranges.size(),
+      conditions.not_null_columns.size(),
+      conditions.string_matches.size());
+    if (auto const& filter = _request.row_filter.join_filter) {
+      SIRIUS_LOG_INFO("[EspressoScanService]   join filter of {} keys on {}",
+                      filter->bloom->valid_build_keys,
+                      filter->probe_column);
+    }
+    if (_request.key_first) {
+      SIRIUS_LOG_INFO(
+        "[EspressoScanService]   {} read first: {} rows passed the cards, {} of them the GPU, {} "
+        "second request(s)",
+        _request.key_first->key_columns.front(),
+        stats.two_step.passed_rows,
+        stats.two_step.surviving_rows,
+        stats.two_step.second_requests);
+    }
+  }
+
+  EspressoOpenScans::Scan const _open_scan;  ///< Ends after everything below
+  card::SiriusScanSession& _session;
+  EspressoStageLog* _stage_log;  ///< Null: no log
+  std::chrono::steady_clock::time_point const _begin = std::chrono::steady_clock::now();
+  std::string _first_file;
+  std::size_t _files = 0;
+  // The flow uses all of these until it ends, so it is the last member.
+  ::cuda::stream_ref _stream;
+  espresso_v1222_scan_request _request;  ///< Holds the image of the join filter
+  rmm::device_async_resource_ref _mr;
+  std::unique_ptr<card::ScanFlow> _flow;  ///< Null until the first files come
+};
+
+constexpr std::size_t STREAMS_OF_SCANS = 4;
 
 }  // namespace
 
 EspressoScanService::EspressoScanService(EspressoSettings const& settings)
   : _cards(open_cards(settings)),
     _scan_session(std::make_unique<card::SiriusScanSession>(_cards->card_access())),
-    _stage_log(open_stage_log(settings.stage_log_path))
+    _stage_log(open_stage_log(settings.stage_log_path)),
+    _streams(STREAMS_OF_SCANS)
 {
-  register_espresso_v1222_scan_dispatcher(
-    [this](espresso_v1222_scan_request const& request,
-           ::cuda::stream_ref stream,
-           rmm::device_async_resource_ref mr) { return scan(request, stream, mr); });
+  register_espresso_v1222_scan_opener(
+    [this](espresso_v1222_scan_request const& request, rmm::device_async_resource_ref mr) {
+      return std::make_unique<card_scan_flow>(
+        _open_scans, *_scan_session, _stage_log.get(), _streams.get_stream(), request, mr);
+    });
   SIRIUS_LOG_INFO("[EspressoScanService] {} card(s) open with {}",
                   settings.active_cards.size(),
                   settings.xclbin_path);
 }
 
-EspressoScanService::~EspressoScanService() { register_espresso_v1222_scan_dispatcher({}); }
+EspressoScanService::~EspressoScanService() { register_espresso_v1222_scan_opener({}); }
 
 void EspressoScanService::run_if_no_scan_is_open(std::function<void()> const& work)
 {
-  std::unique_lock const no_scan(_open_scans, std::try_to_lock);
-  if (no_scan) { work(); }
-}
-
-std::unique_ptr<cudf::table> EspressoScanService::scan(espresso_v1222_scan_request const& request,
-                                                       ::cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref mr)
-{
-  // Named for the GPU profiler: it tells which kernels unpack results of the cards.
-  nvtx3::scoped_range nvtx_range{"EspressoScanService::scan"};
-  std::shared_lock const open_scan(_open_scans);
-  auto const dispatch = to_dispatch_request(request);
-  card::ScanSessionStats stats;
-  // The result is ordered on the caller's stream: the GPU may still unpack it when this returns.
-  auto rows = _scan_session->execute_scan(dispatch, stream, mr, &stats);
-  if (_stage_log) { _stage_log->append(stats.cards.requests); }
-  log_scan(request, stats);
-  return rows;
+  _open_scans.run_if_none(work);
 }
 
 }  // namespace sirius::flowcsd

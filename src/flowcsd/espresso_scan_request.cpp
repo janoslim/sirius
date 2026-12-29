@@ -11,8 +11,8 @@ namespace sirius::flowcsd {
 
 namespace {
 
-std::mutex g_dispatcher_mutex;
-espresso_v1222_scan_dispatcher_fn g_scan_dispatcher;
+std::mutex g_opener_mutex;
+espresso_v1222_scan_opener_fn g_scan_opener;
 
 }  // namespace
 
@@ -23,28 +23,26 @@ bool espresso_cards_accept(string_match_condition const& condition)
                                                           .fold_case     = condition.fold_case});
 }
 
-void register_espresso_v1222_scan_dispatcher(espresso_v1222_scan_dispatcher_fn dispatcher)
+void register_espresso_v1222_scan_opener(espresso_v1222_scan_opener_fn opener)
 {
-  std::lock_guard<std::mutex> lock(g_dispatcher_mutex);
-  g_scan_dispatcher = std::move(dispatcher);
+  std::lock_guard<std::mutex> lock(g_opener_mutex);
+  g_scan_opener = std::move(opener);
 }
 
-std::unique_ptr<cudf::table> dispatch_espresso_v1222_scan(
-  espresso_v1222_scan_request const& request,
-  ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+std::unique_ptr<espresso_v1222_scan_flow> open_espresso_v1222_scan(
+  espresso_v1222_scan_request const& request, rmm::device_async_resource_ref mr)
 {
-  espresso_v1222_scan_dispatcher_fn dispatcher;
+  espresso_v1222_scan_opener_fn opener;
   {
-    std::lock_guard<std::mutex> lock(g_dispatcher_mutex);
-    dispatcher = g_scan_dispatcher;
+    std::lock_guard<std::mutex> lock(g_opener_mutex);
+    opener = g_scan_opener;
   }
-  if (!dispatcher) {
+  if (!opener) {
     throw std::runtime_error(
       "[espresso_scan_request] ESPRESSO_V1222_RUNTIME=1 is set, but nothing that executes card "
       "scans is registered");
   }
-  return dispatcher(request, stream, mr);
+  return opener(request, mr);
 }
 
 }  // namespace sirius::flowcsd

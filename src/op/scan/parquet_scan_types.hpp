@@ -72,6 +72,8 @@ class dynamic_filter_snapshot;
 
 namespace sirius::op::scan {
 
+struct espresso_split_share;
+
 //===----------------------------------------------------------------------===//
 // parquet_ingestible_table_info
 //===----------------------------------------------------------------------===//
@@ -319,6 +321,8 @@ class parquet_split_info : public scan_info {
     return disable_filter_pushdown ||
            (requires_row_positions && !position_reader_filter_available(device));
   }
+  /// What the task of this split gets from the SmartSSD cards. Null without them.
+  std::shared_ptr<espresso_split_share> card_share;
   /// Hive partition values for this split, in @c scan_plan::partition_columns
   /// order. Empty when the plan has no partition columns. Kept on the split so
   /// @ref materialize_table can call @c assemble_scan_output inline on the
