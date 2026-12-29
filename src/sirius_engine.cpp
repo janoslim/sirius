@@ -21,6 +21,8 @@
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parallel/thread_context.hpp"
 #include "expression_evaluator/query_caches.hpp"
+#include "flowcsd/espresso_join_filters.hpp"
+#include "flowcsd/espresso_settings.hpp"
 #include "log/logging.hpp"
 #include "op/scan/gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
@@ -162,6 +164,8 @@ sirius_engine::~sirius_engine()
       runtime_.mark_runtime_unavailable();
     }
   }
+  // No scan of this query runs any more, so nobody looks up its join filters for the cards.
+  if (flowcsd::espresso_v1222_enabled()) { flowcsd::clear_espresso_join_filters(); }
   try {
     query_handle_.finished();
   } catch (std::exception const& e) {
@@ -185,6 +189,7 @@ void sirius_engine::quiesce_plan_users()
 void sirius_engine::reset()
 {
   quiesce_plan_users();
+  if (flowcsd::espresso_v1222_enabled()) { flowcsd::clear_espresso_join_filters(); }
   // Before the plan: the query indexes it, so it must not outlive a plan swap.
   query_.reset();
   sirius_physical_plan = nullptr;

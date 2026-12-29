@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 
 namespace sirius::flowcsd {
 
@@ -73,6 +74,16 @@ std::vector<card::NamedStringPredicate> to_string_predicates(scan_row_conditions
   return predicates;
 }
 
+std::optional<card::NamedJoinBloomFilter> to_bloom_filter(
+  std::optional<espresso_v1222_probe_filter> const& filter)
+{
+  if (!filter) { return std::nullopt; }
+  return card::NamedJoinBloomFilter{
+    .key_column = filter->probe_column,
+    .d_image    = static_cast<std::uint8_t const*>(filter->bloom->jf_bloom_1mib->data()),
+    .image_id   = filter->bloom->publication_id};
+}
+
 card::ScanDispatchRequest to_dispatch_request(espresso_v1222_scan_request const& request)
 {
   card::ScanDispatchRequest dispatch;
@@ -80,10 +91,12 @@ card::ScanDispatchRequest to_dispatch_request(espresso_v1222_scan_request const&
   dispatch.projected_columns = request.projected_columns;
   dispatch.predicates        = to_number_predicates(request.row_filter.conditions);
   dispatch.string_predicates = to_string_predicates(request.row_filter.conditions);
+  dispatch.bloom             = to_bloom_filter(request.row_filter.join_filter);
   return dispatch;
 }
 
-/// One line per scan.
+/// One line per scan. Whether a join filter reached the cards shows nowhere else: without it the
+/// answer is right as well, only slower.
 void log_scan(espresso_v1222_scan_request const& request, card::ScanSessionStats const& stats)
 {
   auto const& conditions = request.row_filter.conditions;
@@ -98,6 +111,11 @@ void log_scan(espresso_v1222_scan_request const& request, card::ScanSessionStats
     conditions.number_ranges.size(),
     conditions.not_null_columns.size(),
     conditions.string_matches.size());
+  if (auto const& filter = request.row_filter.join_filter) {
+    SIRIUS_LOG_INFO("[EspressoScanService]   join filter of {} keys on {}",
+                    filter->bloom->valid_build_keys,
+                    filter->probe_column);
+  }
 }
 
 }  // namespace

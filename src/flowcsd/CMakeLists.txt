@@ -41,6 +41,7 @@ target_sources(sirius_objects PRIVATE scan_condition_translator.cpp)
 
 # These sources see the headers of the runtime, XRT and Tutti; the rest of Sirius does not.
 set(_espresso_card_sources
+    espresso_join_filters.cpp
     espresso_scan_request.cpp
     espresso_scan_service.cpp
     espresso_settings.cpp

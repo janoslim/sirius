@@ -3,10 +3,10 @@
  * @brief Reads the splits of one Parquet scan with the SmartSSD cards.
  *
  * Steps per split:
- *   1. Ask the cards for the row groups, with every condition that they can apply.
+ *   1. Ask the cards for the row groups, with every condition and join filter that they can apply.
  *   2. Evaluate the conditions that they cannot, and bring the columns into output order.
- * The dynamic filter operator behind the scan applies the join filters, as without the cards.
- * Which condition goes where is decided in espresso_scan_plan.hpp.
+ * The join filters that only the GPU has are applied by the dynamic filter operator behind the
+ * scan, as without the cards. Which condition goes where is decided in espresso_scan_plan.hpp.
  * parquet_scan_core is the only user; it also limits the size of a split with
  * split_is_full_for_the_cards.
  */
@@ -60,6 +60,8 @@ class espresso_split_reader {
 
  private:
   espresso_scan_plan _plan;
+  std::vector<std::string> _output_columns;
+  std::shared_ptr<sirius::op::sirius_dynamic_filter_set> _join_filters;  ///< Null: no join
 };
 
 }  // namespace sirius::op::scan

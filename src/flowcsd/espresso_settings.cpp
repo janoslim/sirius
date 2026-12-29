@@ -20,6 +20,7 @@ constexpr char const* XCLBIN         = "ESPRESSO_V1222_XCLBIN";
 constexpr char const* CARDS          = "ESPRESSO_V1222_CARDS";
 constexpr char const* DATASET        = "ESPRESSO_V1222_DATASET";
 constexpr char const* PAGE_ENCODINGS = "ESPRESSO_V1222_PAGE_ENCODINGS";
+constexpr char const* JOIN_FILTERS   = "ESPRESSO_V1222_JOIN_FILTERS";
 constexpr char const* STAGE_LOG      = "ESPRESSO_V1222_STAGE_LOG";
 constexpr int CARD_COUNT             = espresso::v1222::NUM_SMARTSSD_CARDS;
 
@@ -128,6 +129,8 @@ std::vector<std::string> read_dataset_files()
 std::optional<EspressoSettings> EspressoSettings::from_environment()
 {
   if (!runtime_requested()) { return std::nullopt; }
+  static_cast<void>(
+    espresso_v1222_filtering_joins());  // the engine reads it per split; check it now
   return EspressoSettings{.xclbin_path         = read_xclbin_path(),
                           .active_cards        = read_active_cards(),
                           .dataset_files       = read_dataset_files(),
@@ -136,5 +139,13 @@ std::optional<EspressoSettings> EspressoSettings::from_environment()
 }
 
 bool espresso_v1222_enabled() noexcept { return value_of(RUNTIME_SWITCH) == "1"; }
+
+espresso_filtering_joins espresso_v1222_filtering_joins()
+{
+  auto const value = required(JOIN_FILTERS);
+  if (value == "none") { return espresso_filtering_joins::NONE; }
+  if (value == "small") { return espresso_filtering_joins::SMALL; }
+  fail(JOIN_FILTERS, "must be none or small, but is " + value);
+}
 
 }  // namespace sirius::flowcsd

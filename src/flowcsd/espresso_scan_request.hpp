@@ -7,6 +7,7 @@
  */
 #pragma once
 
+#include "flowcsd/espresso_join_filters.hpp"
 #include "flowcsd/scan_row_conditions.hpp"
 
 #include <cudf/column/column.hpp>
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -32,6 +34,8 @@ struct espresso_v1222_file_slice {
 /** Which rows a scan has to return; all parts are joined with AND. */
 struct espresso_v1222_row_filter {
   scan_row_conditions conditions;
+  /// A Bloom filter also lets some wrong rows pass, so the join still has to test the key.
+  std::optional<espresso_v1222_probe_filter> join_filter;
 };
 
 /** Whether the cards can evaluate a string condition (the size of their pattern memory). */

@@ -40,7 +40,9 @@ bool split_is_full_for_the_cards(std::span<row_group_slice const> slices,
 
 espresso_split_reader::espresso_split_reader(parquet_ingestible_table_info const& table,
                                              parquet_source_kind source_kind)
-  : _plan(make_plan(table, source_kind))
+  : _plan(make_plan(table, source_kind)),
+    _output_columns(output_column_names(_plan.columns)),
+    _join_filters(table.sirius_dynamic_filters)
 {
 }
 
@@ -58,7 +60,9 @@ owning_table_view espresso_split_reader::read(
   flowcsd::espresso_v1222_scan_request request{
     .file_slices       = std::move(files),
     .projected_columns = _plan.columns.data_column_names(),
-    .row_filter        = {.conditions = _plan.conditions}};
+    .row_filter        = {
+             .conditions  = _plan.conditions,
+             .join_filter = flowcsd::find_espresso_join_filter(_join_filters.get(), _output_columns)}};
   owning_table_view rows{flowcsd::dispatch_espresso_v1222_scan(request, stream, mr)};
 
   // Step 2.

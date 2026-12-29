@@ -11,6 +11,11 @@
  *   ESPRESSO_V1222_PAGE_ENCODINGS
  *                              page encoding indexes of that data, colon separated: the .tsv files
  *                              in espresso/runtime_v1222/page_encodings
+ *   ESPRESSO_V1222_JOIN_FILTERS
+ *                              which joins filter the rows that the cards send:
+ *                              none   no join
+ *                              small  joins whose keys fit the cards' Bloom filter
+ *                              The engine's own join filters on the GPU stay on in both
  *   ESPRESSO_V1222_STAGE_LOG   optional: CSV file with the times of every card request
  *                              (espresso_stage_log.hpp)
  *
@@ -24,6 +29,9 @@
 #include <vector>
 
 namespace sirius::flowcsd {
+
+/// Which joins filter the rows that the cards send (ESPRESSO_V1222_JOIN_FILTERS).
+enum class espresso_filtering_joins { NONE, SMALL };
 
 struct EspressoSettings {
   std::string xclbin_path;
@@ -39,5 +47,8 @@ struct EspressoSettings {
 
 /// True when ESPRESSO_V1222_RUNTIME=1.
 [[nodiscard]] bool espresso_v1222_enabled() noexcept;
+
+/// Throws std::runtime_error if the variable is missing or wrong.
+[[nodiscard]] espresso_filtering_joins espresso_v1222_filtering_joins();
 
 }  // namespace sirius::flowcsd

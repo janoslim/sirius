@@ -17,6 +17,8 @@
 #include "op/dynamic_filter/dynamic_filter_publisher.hpp"
 
 #include "data/data_batch_utils.hpp"
+#include "flowcsd/espresso_join_filters.hpp"
+#include "flowcsd/espresso_settings.hpp"
 #include "helper/numeric_narrowing.hpp"
 #include "log/logging.hpp"
 #include "memory/runtime_stream_pool.hpp"
@@ -61,6 +63,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -275,6 +278,64 @@ fanout_counts fan_out(dynamic_filter_publish_plan const& plan,
     }
   }
   return counts;
+}
+
+/**
+ * @brief Registry keys of the scan columns that can take the SmartSSD cards' filter over the
+ * admitted key number @p key_index, whose build side has the domain @p build_domain
+ */
+std::vector<std::string> espresso_targets_of_key(
+  dynamic_filter_publish_plan const& plan,
+  std::size_t key_index,
+  std::optional<membership_key_domain> const& build_domain)
+{
+  std::vector<std::string> targets;
+  if (!build_domain) { return targets; }
+  for (auto const& target : plan.probe_targets()) {
+    if (!target.filter_set || !target.filter_set->accepting_filters()) { continue; }
+    for (auto const& binding : target.key_bindings) {
+      if (binding.admitted_key_index != key_index) { continue; }
+      // The cards hash stored integers, so both sides must store equal keys as equal integers: the
+      // rule that fan_out applies to the other membership filters.
+      if (!membership_probe_compatible(*build_domain, binding.probe_storage_type)) { continue; }
+      targets.push_back(
+        flowcsd::espresso_join_filter_key(target.filter_set.get(), binding.channel_push_ordinal));
+    }
+  }
+  return targets;
+}
+
+/**
+ * @brief The filters that the SmartSSD cards apply for the build keys @p column, one entry per scan
+ * column that takes them. None if the cards are off or the filter cannot be built.
+ *
+ * The filter is written asynchronously on @p stream; the caller publishes it after a sync.
+ */
+std::vector<flowcsd::espresso_join_filter_entry> make_espresso_filters(
+  dynamic_filter_publish_plan const& plan,
+  std::size_t key_index,
+  key_filters const& filters,
+  cudf::column_view const& column,
+  std::size_t valid_rows,
+  ::cuda::stream_ref stream,
+  ::cuda::mr::device_resource_ref mr)
+{
+  if (!flowcsd::espresso_v1222_enabled() ||
+      flowcsd::espresso_v1222_filtering_joins() == flowcsd::espresso_filtering_joins::NONE) {
+    return {};
+  }
+  // The cards drop rows whose key is NULL.
+  if (plan.admitted_keys()[key_index].preserve_nulls) { return {}; }
+  auto const targets = espresso_targets_of_key(plan, key_index, filters.membership_domain);
+  if (targets.empty()) { return {}; }
+  auto const filter = flowcsd::build_espresso_join_filter(column, valid_rows, stream, mr);
+  if (!filter) { return {}; }
+
+  std::vector<flowcsd::espresso_join_filter_entry> entries;
+  for (auto const& target : targets) {
+    entries.emplace_back(target, filter);
+  }
+  return entries;
 }
 
 void merge_across_workers(cross_worker_filter_merge& merge,
@@ -1203,6 +1264,7 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
   }
 
   std::vector<key_filters> per_key(admitted_keys.size());
+  std::vector<flowcsd::espresso_join_filter_entry> pending_espresso_filters;
   // Build columns restored from a narrowed carrier; filters copy from them asynchronously on
   // `stream`, so they must outlive the synchronize below.
   std::vector<std::unique_ptr<cudf::column>> restored_build_columns;
@@ -1408,6 +1470,10 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
         }
       }
       if (filters.zone_map) { ++outcome.zone_map_filters_built; }
+      std::ranges::move(
+        make_espresso_filters(
+          plan, admitted_key_index, filters, col, valid_rows, stream, allocator_ref),
+        std::back_inserter(pending_espresso_filters));
       SIRIUS_LOG_DEBUG(
         "[publish_dynamic_filters] dynamic filter key {}: build_rows={} (valid={}) zone_map={} "
         "membership: in_list_set={}B bloom={}B L2={}B inlist_max_l2_fraction={} -> {}",
@@ -1428,7 +1494,8 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
     }
 
     // Finish construction and replication before publishing to independent consumer streams.
-    if (std::ranges::any_of(per_key, [](key_filters const& filters) {
+    if (!pending_espresso_filters.empty() ||
+        std::ranges::any_of(per_key, [](key_filters const& filters) {
           return filters.membership || filters.zone_map;
         })) {
       stream.sync();
@@ -1456,6 +1523,7 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
     // publication after construction and replication, but before the first push to any target
     // channel, providing a mechanism to separate replication from publication.
     if (before_fanout && !before_fanout()) { return outcome; }
+    flowcsd::register_espresso_join_filters(pending_espresso_filters);
 
     auto const counts = fan_out(plan, producers, per_key, [] {});
     SIRIUS_LOG_INFO(
