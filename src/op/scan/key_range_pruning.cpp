@@ -222,6 +222,22 @@ std::optional<footer_bounds> chunk_bounds(pq::FileMetaData const& metadata,
   return bounds_of(meta.statistics, meta.type, type_ordered(metadata, chunk));
 }
 
+std::optional<text_bounds> chunk_text_bounds(pq::FileMetaData const& metadata,
+                                             pq::RowGroup const& row_group,
+                                             std::size_t chunk)
+{
+  if (chunk >= row_group.columns.size() || !type_ordered(metadata, chunk)) { return std::nullopt; }
+  auto const& meta       = row_group.columns[chunk].meta_data;
+  auto const& statistics = meta.statistics;
+  if (meta.type != pq::Type::BYTE_ARRAY || !statistics.min_value || !statistics.max_value) {
+    return std::nullopt;
+  }
+  auto const as_text = [](std::vector<std::uint8_t> const& bytes) {
+    return std::string_view(reinterpret_cast<char const*>(bytes.data()), bytes.size());
+  };
+  return text_bounds{.low = as_text(*statistics.min_value), .high = as_text(*statistics.max_value)};
+}
+
 std::optional<std::size_t> key_column_chunk(pq::FileMetaData const& metadata,
                                             std::string const& name,
                                             std::size_t position,

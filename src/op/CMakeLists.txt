@@ -35,6 +35,7 @@ target_sources(
           scan/dynamic_filter_merge.cpp
           scan/espresso_gpu_join_filters.cpp
           scan/espresso_join_read_planner.cpp
+          scan/espresso_row_group_pruning.cpp
           scan/espresso_scan_plan.cpp
           scan/espresso_split_reader.cpp
           scan/sirius_physical_dynamic_filter.cpp

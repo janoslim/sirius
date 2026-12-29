@@ -85,6 +85,9 @@ class espresso_split_reader {
   espresso_split_reader(parquet_ingestible_table_info const& table,
                         parquet_source_kind source_kind);
 
+  /// What the cards filter by, except for the join filters.
+  [[nodiscard]] flowcsd::scan_row_conditions const& conditions() const { return _plan.conditions; }
+
   [[nodiscard]] std::shared_ptr<espresso_waiting_splits> const& waiting_splits() const
   {
     return _waiting;

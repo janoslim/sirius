@@ -37,6 +37,7 @@
 #include <op/dynamic_filter/sirius_dynamic_filter.hpp>
 #include <op/scan/detail/read_retirement.hpp>
 #include <op/scan/dynamic_filter_merge.hpp>
+#include <op/scan/espresso_row_group_pruning.hpp>
 #include <op/scan/espresso_split_reader.hpp>
 #include <op/scan/key_range_pruning.hpp>
 #include <op/scan/parquet_batch_layout.hpp>
@@ -1907,8 +1908,9 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   // Translate the filter for reader-side row-group pruning unless disabled. The
   // translated cuDF AST must outlive filter_row_groups_with_stats below.
   // Pushes _static_pushdown_expression, not the full predicate.
+  // A scan of the SmartSSD cards prunes on the CPU below.
   std::optional<gpu_expression_translator::translated_expression> ast_expression = std::nullopt;
-  if (_static_pushdown_expression && !stats_filter_unsafe) {
+  if (_static_pushdown_expression && !stats_filter_unsafe && !_espresso_reader) {
     auto name_resolver = [&](duckdb::idx_t ref_index) -> std::string {
       return statistics_name(ref_index).value();
     };
@@ -2074,6 +2076,10 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
                      file_path,
                      rgs_before,
                      row_group_indices.size());
+  }
+  if (_espresso_reader) {
+    row_group_indices =
+      row_groups_that_may_pass(metadata, row_group_indices, _espresso_reader->conditions());
   }
 
   // Prune from null_count for the conjuncts cuDF could not take. `IS NULL`

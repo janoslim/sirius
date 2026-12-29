@@ -35,6 +35,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sirius::op::scan {
@@ -90,6 +91,21 @@ struct footer_bounds {
  * signed column: take @p chunk from @ref key_column_chunk.
  */
 [[nodiscard]] std::optional<footer_bounds> chunk_bounds(
+  cudf::io::parquet::FileMetaData const& metadata,
+  cudf::io::parquet::RowGroup const& row_group,
+  std::size_t chunk);
+
+/// The smallest and largest string a footer records for a chunk. A writer may have shortened them,
+/// but then every string still lies between them. They point into the footer.
+struct text_bounds {
+  std::string_view low;
+  std::string_view high;
+};
+
+/// The bounds the footer gives chunk @p chunk of @p row_group, in the order of bytes; nullopt when
+/// it is not a BYTE_ARRAY chunk, or has none that can be used. The deprecated `min`/`max` cannot:
+/// writers compared the bytes as signed values.
+[[nodiscard]] std::optional<text_bounds> chunk_text_bounds(
   cudf::io::parquet::FileMetaData const& metadata,
   cudf::io::parquet::RowGroup const& row_group,
   std::size_t chunk);

@@ -478,6 +478,7 @@ set(TEST_SOURCES
     test/cpp/scan/test_dynamic_filter_integration.cpp
     test/cpp/scan/test_espresso_gpu_join_filters.cpp
     test/cpp/scan/test_espresso_join_read_planner.cpp
+    test/cpp/scan/test_espresso_row_group_pruning.cpp
     test/cpp/scan/test_espresso_scan.cpp
     test/cpp/scan/test_fused_membership_mask.cpp
     test/cpp/scan/test_fused_scan_filter_delivery.cpp
