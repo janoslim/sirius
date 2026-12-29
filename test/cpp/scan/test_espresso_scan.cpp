@@ -566,9 +566,11 @@ TEST_CASE_METHOD(card_scan_fixture,
     if (split == FIRST_WITH_FILTER) { producer.finish(); }
   });
   REQUIRE(cards.scans.size() == FIRST_WITH_FILTER + 1);
-  CHECK(cards.scans[0].files.size() <= 2);
-  CHECK(cards.scans[1].files.size() <= 2);
-  CHECK(cards.mean_cards_with_work(cards.scans[2]) >= 7.5);
+  auto const first  = cards.scans[0].files.size();
+  auto const second = cards.scans[1].files.size();
+  CHECK(first <= 2);
+  CHECK(second <= 2);
+  CHECK(cards.scans[2].files.size() == FILES - first - second);  // all others at once
   CHECK(are_all_keys_once(sorted_keys(results), ROWS_OF_ALL_FILES));
 }
 

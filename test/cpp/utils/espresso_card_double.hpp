@@ -79,11 +79,8 @@ class espresso_card_double {
 
   espresso_card_double()
   {
-    flowcsd::register_espresso_v1222_scan_opener([this](auto const& request, auto /*mr*/) {
-      std::lock_guard<std::mutex> lock(_mutex);
-      scans.push_back({.request = request});
-      return std::make_unique<flow>(*this, scans.back());
-    });
+    flowcsd::register_espresso_v1222_scan_opener(
+      [this](auto const& request, auto /*mr*/) { return open(request); });
   }
   ~espresso_card_double() { flowcsd::register_espresso_v1222_scan_opener({}); }
   espresso_card_double(espresso_card_double const&)            = delete;
@@ -108,6 +105,14 @@ class espresso_card_double {
     row_counts rows;
     std::vector<cards_at_take> takes;
   };
+
+  std::unique_ptr<flowcsd::espresso_v1222_scan_flow> open(
+    flowcsd::espresso_v1222_scan_request const& request)
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    scans.push_back({.request = request});
+    return std::make_unique<flow>(*this, scans.back());
+  }
 
   /// The mean number of cards that had a row group to read, from the first take of @p one until
   /// fewer row groups of the whole scan are left than there are cards.
