@@ -31,10 +31,8 @@ __attribute__((constructor)) void prepare_cuda_for_the_cards()
 std::unique_ptr<card::LiveSmartSsdSession> open_cards(EspressoSettings const& settings)
 {
   card::LiveSmartSsdSession::Options options;
-  options.xclbin_path               = settings.xclbin_path;
-  options.dataset_file_paths        = settings.dataset_files;
-  options.page_encoding_index_paths = settings.page_encoding_files;
-  options.active_cards              = settings.active_cards;
+  options.xclbin_path  = settings.xclbin_path;
+  options.active_cards = settings.active_cards;
   return std::make_unique<card::LiveSmartSsdSession>(options);
 }
 
@@ -152,10 +150,9 @@ EspressoScanService::EspressoScanService(EspressoSettings const& settings)
     [this](espresso_v1222_scan_request const& request,
            ::cuda::stream_ref stream,
            rmm::device_async_resource_ref mr) { return scan(request, stream, mr); });
-  SIRIUS_LOG_INFO("[EspressoScanService] {} card(s) open with {}, {} Parquet file(s) registered",
+  SIRIUS_LOG_INFO("[EspressoScanService] {} card(s) open with {}",
                   settings.active_cards.size(),
-                  settings.xclbin_path,
-                  settings.dataset_files.size());
+                  settings.xclbin_path);
 }
 
 EspressoScanService::~EspressoScanService() { register_espresso_v1222_scan_dispatcher({}); }

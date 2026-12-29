@@ -18,8 +18,6 @@ namespace fs = std::filesystem;
 constexpr char const* RUNTIME_SWITCH = "ESPRESSO_V1222_RUNTIME";
 constexpr char const* XCLBIN         = "ESPRESSO_V1222_XCLBIN";
 constexpr char const* CARDS          = "ESPRESSO_V1222_CARDS";
-constexpr char const* DATASET        = "ESPRESSO_V1222_DATASET";
-constexpr char const* PAGE_ENCODINGS = "ESPRESSO_V1222_PAGE_ENCODINGS";
 constexpr char const* JOIN_FILTERS   = "ESPRESSO_V1222_JOIN_FILTERS";
 constexpr char const* STAGE_LOG      = "ESPRESSO_V1222_STAGE_LOG";
 constexpr int CARD_COUNT             = espresso::v1222::NUM_SMARTSSD_CARDS;
@@ -73,15 +71,6 @@ std::string read_xclbin_path()
   return path;
 }
 
-std::vector<std::string> read_page_encoding_files()
-{
-  auto files = split(required(PAGE_ENCODINGS), ':');
-  for (auto const& file : files) {
-    require_file(PAGE_ENCODINGS, file);
-  }
-  return files;
-}
-
 std::vector<std::uint32_t> read_active_cards()
 {
   std::set<std::uint32_t> cards;
@@ -97,33 +86,6 @@ std::vector<std::uint32_t> read_active_cards()
   return {cards.begin(), cards.end()};
 }
 
-std::vector<std::string> parquet_files_below(fs::path const& directory)
-{
-  std::vector<std::string> files;
-  for (auto const& entry : fs::recursive_directory_iterator(directory)) {
-    if (entry.path().extension() == ".parquet" && entry.is_regular_file()) {
-      files.push_back(entry.path().string());
-    }
-  }
-  return files;
-}
-
-std::vector<std::string> read_dataset_files()
-{
-  std::set<std::string> files;
-  for (auto const& path : split(required(DATASET), ':')) {
-    if (fs::is_regular_file(path)) {
-      files.insert(path);
-      continue;
-    }
-    if (!fs::is_directory(path)) { fail(DATASET, "names a missing path: '" + path + "'"); }
-    auto const found = parquet_files_below(path);
-    if (found.empty()) { fail(DATASET, "names a directory without *.parquet files: " + path); }
-    files.insert(found.begin(), found.end());
-  }
-  return {files.begin(), files.end()};
-}
-
 }  // namespace
 
 std::optional<EspressoSettings> EspressoSettings::from_environment()
@@ -131,11 +93,9 @@ std::optional<EspressoSettings> EspressoSettings::from_environment()
   if (!runtime_requested()) { return std::nullopt; }
   static_cast<void>(
     espresso_v1222_filtering_joins());  // the engine reads it per split; check it now
-  return EspressoSettings{.xclbin_path         = read_xclbin_path(),
-                          .active_cards        = read_active_cards(),
-                          .dataset_files       = read_dataset_files(),
-                          .page_encoding_files = read_page_encoding_files(),
-                          .stage_log_path      = value_of(STAGE_LOG)};
+  return EspressoSettings{.xclbin_path    = read_xclbin_path(),
+                          .active_cards   = read_active_cards(),
+                          .stage_log_path = value_of(STAGE_LOG)};
 }
 
 bool espresso_v1222_enabled() noexcept { return value_of(RUNTIME_SWITCH) == "1"; }

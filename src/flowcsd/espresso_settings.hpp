@@ -5,12 +5,6 @@
  *   ESPRESSO_V1222_RUNTIME=1   turn the path on (unset, empty or 0: off, nothing below is read)
  *   ESPRESSO_V1222_XCLBIN      card image file
  *   ESPRESSO_V1222_CARDS       cards to open, 0 to 7, comma separated ("0" or "0,1,2")
- *   ESPRESSO_V1222_DATASET     Parquet files or directories, colon separated; directories are
- *                              searched for *.parquet. It must name every file that a query reads,
- *                              all on opened cards, because the GPU reads all footers at the start
- *   ESPRESSO_V1222_PAGE_ENCODINGS
- *                              page encoding indexes of that data, colon separated: the .tsv files
- *                              in espresso/runtime_v1222/page_encodings
  *   ESPRESSO_V1222_JOIN_FILTERS
  *                              which joins filter the rows that the cards send:
  *                              none             no join
@@ -38,8 +32,6 @@ enum class espresso_filtering_joins { NONE, SMALL, SMALL_AND_LARGE };
 struct EspressoSettings {
   std::string xclbin_path;
   std::vector<std::uint32_t> active_cards;
-  std::vector<std::string> dataset_files;  ///< sorted, without duplicates
-  std::vector<std::string> page_encoding_files;
   std::string stage_log_path;  ///< empty: no log
 
   /// The checked settings, or nullopt when the path is off. Throws std::runtime_error naming the
