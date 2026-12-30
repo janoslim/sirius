@@ -28,6 +28,7 @@
 #include "utils/telemetry_utils.hpp"
 
 #include <cudf/utilities/default_stream.hpp>
+#include <util/env_guard.hpp>
 
 #include <cucascade/data/data_repository.hpp>
 #include <cucascade/memory/reservation_manager_configurator.hpp>
@@ -687,14 +688,14 @@ TEST_CASE(
 TEST_CASE("compute_pipeline_priorities ranks source-first and downstream-first", "[task_creator]")
 {
   test_fixture fixture;
-  // build --FULL--> join <--PIPELINE-- probe;  join, other --PIPELINE--> merge --> result.
+  // build --FULL--> join <--PARTIAL-- partition <--PARTIAL-- probe; join and other feed merge.
   // One operator per pipeline is its source and its sink, as the planner wires ports.
   std::vector<std::unique_ptr<mock_sirius_physical_operator>> ops;
   std::vector<std::shared_ptr<sirius_pipeline>> pipelines;
   sirius_pipeline_build_state build_state;
-  auto const add = [&] {
+  auto const add = [&](SiriusPhysicalOperatorType type = SiriusPhysicalOperatorType::PROJECTION) {
     auto pipeline = fixture.create_mock_pipeline();
-    auto& op      = *ops.emplace_back(std::make_unique<mock_sirius_physical_operator>());
+    auto& op      = *ops.emplace_back(std::make_unique<mock_sirius_physical_operator>(type));
     op.set_pipeline(pipeline);
     build_state.set_pipeline_source(*pipeline, op);
     build_state.set_pipeline_sink(
@@ -715,13 +716,15 @@ TEST_CASE("compute_pipeline_priorities ranks source-first and downstream-first",
       {to->get_source().get(), port_name, quent::now_v7()});
   };
   auto build  = add();
-  auto probe  = add();
-  auto join   = add();
+  auto probe     = add(SiriusPhysicalOperatorType::GPU_SCAN);
+  auto partition = add(SiriusPhysicalOperatorType::PARTITION);
+  auto join      = add(SiriusPhysicalOperatorType::HASH_JOIN);
   auto other  = add();
   auto merge  = add();
   auto result = add();
   connect(build, join, MemoryBarrierType::FULL, "build");
-  connect(probe, join, MemoryBarrierType::PIPELINE, "default");
+  connect(probe, partition, MemoryBarrierType::PARTIAL, "default");
+  connect(partition, join, MemoryBarrierType::PARTIAL, "default");
   connect(join, merge, MemoryBarrierType::PIPELINE, "left");
   connect(other, merge, MemoryBarrierType::PIPELINE, "right");
   connect(merge, result, MemoryBarrierType::PIPELINE, "default");
@@ -732,7 +735,7 @@ TEST_CASE("compute_pipeline_priorities ranks source-first and downstream-first",
   sirius::planner::query query(
     pipelines, tctx->context(), query_id, {quent::now_v7(), tctx->worker_id().raw(), query_id});
 
-  // Ranks within the query, in the order build, probe, join, other, merge, result.
+  // Ranks within the query, in the order build, probe, partition, join, other, merge, result.
   using sirius::creator::priority_order;
   auto const ranks = [&](bool downstream_first, priority_order order = priority_order::source) {
     task_creator creator(fixture.lifecycle,
@@ -745,11 +748,17 @@ TEST_CASE("compute_pipeline_priorities ranks source-first and downstream-first",
     }
     return out;
   };
-  // Source-first: a shared endpoint (merge) runs as soon as its first branch wants it.
-  CHECK(ranks(false) == std::vector<queue_priority>{0, 1, 2, 5, 3, 4});
-  // A ready join gets a turn before more probe scans, while the build retains precedence.
-  CHECK(ranks(false, priority_order::sink) == std::vector<queue_priority>{0, 4, 3, 5, 2, 1});
-  // Downstream-first: merge ranks ahead of both branches that feed it, and the probe-side scan
-  // ranks ahead of the build-side scan.
-  CHECK(ranks(true) == std::vector<queue_priority>{5, 4, 3, 2, 1, 0});
+  std::vector<queue_priority> const source_first{0, 1, 2, 3, 6, 4, 5};
+  {
+    sirius::util::env_guard const ordinary("ESPRESSO_V1222_RUNTIME", "0");
+    CHECK(ranks(false) == source_first);
+  }
+  sirius::util::env_guard const cards("ESPRESSO_V1222_RUNTIME", "1");
+  CHECK(ranks(false) == std::vector<queue_priority>{0, 3, 2, 1, 6, 4, 5});
+  CHECK(ranks(false, priority_order::sink) == std::vector<queue_priority>{0, 5, 4, 3, 6, 2, 1});
+  CHECK(ranks(true) == std::vector<queue_priority>{6, 5, 4, 3, 2, 1, 0});
+
+  // A full single-input barrier does not cut the planner's branch, but it stops streaming.
+  partition->get_source()->get_port("default")->type = MemoryBarrierType::FULL;
+  CHECK(ranks(false) == source_first);
 }

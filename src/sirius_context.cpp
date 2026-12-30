@@ -1396,15 +1396,8 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
                                                        &config_.get_hw_topology(),
                                                        &downgrade_executors_);
 
-  auto creator_config = config_.get_task_creator_config();
-  // A card scan can queue every split before its first batch arrives. Drain ready
-  // consumers within the branch without moving the probe ahead of the build.
-  if (espresso_settings && !creator_config.downstream_first) {
-    creator_config.priority = sirius::creator::priority_order::sink;
-    SIRIUS_LOG_INFO("Espresso: prioritizing ready consumers within each pipeline branch");
-  }
   task_creator_ = std::make_unique<sirius::creator::task_creator>(
-    query_lifecycle_, std::move(creator_config), *memory_manager_, topology_index_);
+    query_lifecycle_, config_.get_task_creator_config(), *memory_manager_, topology_index_);
   task_creator_->set_task_scheduler(*task_scheduler_);
   task_scheduler_->set_task_creator(*task_creator_);
 

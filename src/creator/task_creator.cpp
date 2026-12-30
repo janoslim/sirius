@@ -17,6 +17,7 @@
 #include "creator/task_creator.hpp"
 
 #include "exec/leased_callable.hpp"
+#include "flowcsd/espresso_settings.hpp"
 #include "log/logging.hpp"
 #include "memory/topology_index.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
@@ -196,6 +197,20 @@ void task_creator::prepare_for_query(const sirius::planner::query& query,
   }
 }
 
+/// A card scan can queue all splits before returning the first one. Prefer its ready
+/// consumers only up to the first streaming join, never across a materialization barrier.
+static std::size_t streaming_join_prefix(planner::query_index::branch chain)
+{
+  using type = op::SiriusPhysicalOperatorType;
+  if (chain.front()->get_source_operator().second != type::GPU_SCAN) { return 0; }
+  for (std::size_t pos = 1; pos < chain.size(); ++pos) {
+    auto const* consumer = chain[pos]->get_source().get();
+    if (!consumer || consumer->has_full_barrier_from(chain[pos - 1])) { return 0; }
+    if (consumer->type == type::HASH_JOIN) { return pos + 1; }
+  }
+  return 0;
+}
+
 std::unordered_map<const pipeline::sirius_pipeline*, exec::queue_priority>
 task_creator::compute_pipeline_priorities(const sirius::planner::query& query) const
 {
@@ -221,6 +236,8 @@ task_creator::compute_pipeline_priorities(const sirius::planner::query& query) c
   if (branches.empty()) { return priorities; }
 
   const bool sink_first = _config.priority == priority_order::sink;
+  const bool stream_joins =
+    !sink_first && !_config.downstream_first && flowcsd::espresso_v1222_enabled();
 
   // Stride larger than any branch length keeps cross-branch ordering strictly dominant over the
   // within-branch offset.
@@ -237,13 +254,12 @@ task_creator::compute_pipeline_priorities(const sirius::planner::query& query) c
   for (std::size_t b = 0; b < num_branches; ++b) {
     const auto& chain               = branches[b];
     const auto len                  = chain.size();
+    const auto reverse_count = sink_first ? len : (stream_joins ? streaming_join_prefix(chain) : 0);
     const exec::queue_priority base = static_cast<exec::queue_priority>(b) * stride;
     for (std::size_t pos = 0; pos < len; ++pos) {
-      // source: head (pos 0) gets the smallest offset so it runs first; sink reverses
-      // within-branch.
-      const exec::queue_priority within   = sink_first
-                                              ? static_cast<exec::queue_priority>(len - 1 - pos)
-                                              : static_cast<exec::queue_priority>(pos);
+      // The suffix keeps its original ranks, including aggregate and merge work.
+      const auto within = static_cast<exec::queue_priority>(
+        pos < reverse_count ? reverse_count - 1 - pos : pos);
       const exec::queue_priority priority = base + within;
       auto [it, inserted]                 = priorities.try_emplace(chain[pos], priority);
       if (!inserted) {
