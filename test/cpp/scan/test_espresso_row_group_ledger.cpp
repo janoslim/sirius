@@ -114,32 +114,44 @@ TEST_CASE("Espresso row-group ledger: rejects duplicate, empty, or mismatched co
   CHECK(ledger.row_groups_taken_early() == 0);
 }
 
-TEST_CASE("Espresso row-group ledger: progressive submission feeds cards without over-queuing",
+TEST_CASE("Espresso row-group ledger: two-stage submission sends starter batch then all remaining once",
           "[scan][espresso_v1222]")
 {
-  constexpr std::size_t LOW_WATERMARK = 64;
   espresso_row_group_ledger ledger;
 
-  // Nothing queued yet and unsubmitted splits wait -> must submit.
-  CHECK(ledger.should_submit_more(false, true, LOW_WATERMARK));
-  CHECK_FALSE(ledger.should_submit_more(true, false, LOW_WATERMARK));
+  // Stage 1: before any submission, first worker gets INITIAL_BATCH (~32 files).
+  CHECK(ledger.next_submission_mode(false, true, false) == submission_mode::INITIAL_BATCH);
+  CHECK(ledger.next_submission_mode(true, false, false) == submission_mode::NONE);
 
-  // Once >= LOW_WATERMARK row groups are queued and the current task's split is already submitted,
-  // tasks skip submission and drain BAR1 slots immediately via take().
-  ledger.record_submitted({{"d0/a.parquet", std::vector<std::uint32_t>(80, 0)}}, {80});
-  CHECK_FALSE(ledger.should_submit_more(true, true, LOW_WATERMARK));
-  // If the current task's own split is not submitted yet, it must still be submitted.
-  CHECK(ledger.should_submit_more(false, true, LOW_WATERMARK));
+  ledger.record_submitted({{"d0/starter.parquet", std::vector<std::uint32_t>(32, 0)}}, {32});
+  CHECK(ledger.submissions_count() == 1);
 
-  // After draining below the watermark (80 - 20 = 60 < 64), the next turn tops the cards back up.
-  split_share_state share{.is_submitted = true, .row_groups_to_take = 80};
-  std::vector<std::size_t> twenty_finished(20);
-  for (std::size_t i = 0; i < twenty_finished.size(); ++i) {
-    twenty_finished[i] = i;
+  // During the starter worker's own turn (`starter_batch_submitted_this_turn == true`), while any
+  // starter row groups remain on the cards, it skips the 2nd submission so it returns its first
+  // batch immediately without holding the lock for 800+ file footers.
+  CHECK(ledger.next_submission_mode(true, true, true) == submission_mode::NONE);
+
+  // Stage 2: as soon as the next worker enters (`starter_batch_submitted_this_turn == false`), it
+  // submits ALL_REMAINING files in one batched open — without waiting for cards to drain low!
+  CHECK(ledger.next_submission_mode(true, true, false) == submission_mode::ALL_REMAINING);
+  CHECK(ledger.next_submission_mode(false, true, false) == submission_mode::ALL_REMAINING);
+
+  // Also, if a selective scan's first worker drains all 32 starter row groups by itself before
+  // filling a batch, it immediately transitions to ALL_REMAINING on its next iteration.
+  split_share_state starter_share{.is_submitted = true, .row_groups_to_take = 32};
+  std::vector<std::size_t> all_starter(32);
+  for (std::size_t i = 0; i < all_starter.size(); ++i) {
+    all_starter[i] = i;
   }
-  ledger.finish(share, twenty_finished);
-  CHECK(ledger.row_groups_left() == 60);
-  CHECK(ledger.should_submit_more(true, true, LOW_WATERMARK));
+  ledger.finish(starter_share, all_starter);
+  CHECK(ledger.row_groups_left() == 0);
+  CHECK(ledger.next_submission_mode(true, true, true) == submission_mode::ALL_REMAINING);
+
+  // After the 2nd submission opens all remaining files (`has_unsubmitted_splits == false`), no
+  // further submissions ever occur (total submissions == 2).
+  ledger.record_submitted({{"d1/rest.parquet", std::vector<std::uint32_t>(200, 0)}}, {200});
+  CHECK(ledger.submissions_count() == 2);
+  CHECK(ledger.next_submission_mode(true, false, false) == submission_mode::NONE);
 }
 
 TEST_CASE("Espresso row-group ledger: close_flow preserves early-borrowed count for late splits and OOM retry",

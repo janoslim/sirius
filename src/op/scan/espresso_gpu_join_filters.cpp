@@ -68,10 +68,11 @@ join_filter_counts count_kept_rows(std::vector<gpu_join_filter> const& filters,
   auto const row_count = static_cast<std::uint64_t>(rows.num_rows());
   join_filter_counts counts{.row_groups = row_groups, .rows = row_count};
   for (std::size_t f = 0; f < filters.size(); ++f) {
-    auto const keys = rows.column(static_cast<cudf::size_type>(filter_columns[f]));
-    auto const mask = mask_of(filters[f], keys, device_id, stream, mr);
-    counts.kept_by_each.push_back(mask && row_count > 0 ? count_true(*mask, stream, mr)
-                                                        : row_count);
+    auto const keys       = rows.column(static_cast<cudf::size_type>(filter_columns[f]));
+    auto const mask       = mask_of(filters[f], keys, device_id, stream, mr);
+    std::uint64_t const k = mask && row_count > 0 ? count_true(*mask, stream, mr) : row_count;
+    counts.kept_by_each.push_back(k);
+    counts.active_row_groups_by_each.push_back(k > 0 ? row_groups : 0);
   }
   return counts;
 }
@@ -81,7 +82,8 @@ join_filter_counts join_filter_counter::counts_of(std::vector<gpu_join_filter> c
   std::lock_guard const lock(_mutex);
   if (_filters != filters) {
     _filters = filters;
-    _counts  = {.kept_by_each = std::vector<std::uint64_t>(filters.size(), 0)};
+    _counts  = {.kept_by_each              = std::vector<std::uint64_t>(filters.size(), 0),
+                .active_row_groups_by_each = std::vector<std::size_t>(filters.size(), 0)};
   }
   return _counts;
 }
@@ -95,6 +97,10 @@ void join_filter_counter::add(std::vector<gpu_join_filter> const& filters,
   _counts.rows += counts.rows;
   for (std::size_t f = 0; f < counts.kept_by_each.size(); ++f) {
     _counts.kept_by_each[f] += counts.kept_by_each[f];
+    if (f < counts.active_row_groups_by_each.size() &&
+        f < _counts.active_row_groups_by_each.size()) {
+      _counts.active_row_groups_by_each[f] += counts.active_row_groups_by_each[f];
+    }
   }
 }
 

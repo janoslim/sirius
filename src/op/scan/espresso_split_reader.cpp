@@ -14,6 +14,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <tuple>
@@ -34,16 +35,22 @@ espresso_scan_plan make_plan(parquet_ingestible_table_info const& table,
   return make_espresso_scan_plan(table, flowcsd::espresso_cards_accept);
 }
 
-/// Files submitted per turn (4 files per card across 8 cards) and low-watermark row groups on the
-/// cards so the first task starts `take()` within a few milliseconds instead of opening hundreds of
-/// file footers while BAR1 output slots fill up and stall.
-constexpr std::size_t MAX_FILES_PER_SUBMISSION        = 32;
-constexpr std::size_t LOW_WATERMARK_QUEUED_ROW_GROUPS = 64;
+/// Two-stage file submission constants: stage 1 submits 32 files (4 per card across 8 cards) so
+/// cards start streaming in ~15 ms without overflowing the 16 BAR1 slots; stage 2 submits all
+/// remaining waiting files in one batched open on the next worker entry (max 2 submissions total).
+constexpr std::size_t INITIAL_SUBMISSION_MAX_FILES = 32;
+constexpr std::size_t ALL_REMAINING_FILES          = std::numeric_limits<std::size_t>::max();
 
-/// Upper bound on coalesced output batch bytes per task turn: 64 MiB holds millions of rows
-/// (saturating all GPU SMs) while letting downstream operators start 6x earlier than the 386 MB
-/// split target and cutting per-thread scan peak memory and OOM retry loss by 6x.
-constexpr std::size_t MAX_COALESCED_BATCH_BYTES = std::size_t{64} << 20;
+/// Zero-copy vs small-batch coalescing thresholds:
+/// - When the first `_flow->take` table already holds >= 512K rows or >= 16 MiB (and covers this
+///   split's own due row groups), return it directly with 0 GPU `concatenated()` copies.
+/// - Single-call unpack cap (128 MiB) lets one `SlotUnpacker` launch unpack all arrived row groups
+///   of a typical split without splitting or allocating a 384 MiB buffer.
+/// - Only small post-filter chunks (< 512K rows and < 16 MiB) coalesce across splits up to 64 MiB.
+constexpr cudf::size_type MIN_ZERO_COPY_BATCH_ROWS  = 524'288;
+constexpr std::size_t MIN_ZERO_COPY_BATCH_BYTES     = std::size_t{16} << 20;
+constexpr std::size_t MAX_SINGLE_UNPACK_BATCH_BYTES = std::size_t{128} << 20;
+constexpr std::size_t MAX_COALESCED_BATCH_BYTES     = std::size_t{64} << 20;
 
 /// Ratio between FOR tile payload + descriptor bytes and uncompressed delta/dictionary bytes on
 /// sorted or locally clustered numeric columns [calibrated on simulated_kernel_18.tsv].
@@ -283,7 +290,8 @@ espresso_split_reader::espresso_split_reader(parquet_ingestible_table_info const
   : _plan(make_plan(table, source_kind)),
     _output_columns(output_column_names(_plan.columns)),
     _join_filters(table.sirius_dynamic_filters),
-    _batch_bytes(std::min(table.approximate_batch_size, MAX_COALESCED_BATCH_BYTES)),
+    _split_unpack_bytes(std::min(table.approximate_batch_size, MAX_SINGLE_UNPACK_BATCH_BYTES)),
+    _coalesce_batch_bytes(std::min(table.approximate_batch_size, MAX_COALESCED_BATCH_BYTES)),
     _waiting(std::make_shared<espresso_waiting_splits>())
 {
 }
@@ -335,9 +343,12 @@ std::vector<std::unique_ptr<cudf::table>> espresso_split_reader::take_rows(task_
   // last join filter has come, and after it is known whether the keys of a join are read first.
   bool const filters_are_complete =
     !_join_filters || !_join_filters->has_producers() || _join_filters->snapshot().terminal();
-  auto const candidates = filters_to_read_first(find_card_filter(), now.device_id);
-  bool const must_count =
-    !candidates.empty() && _counter.counts_of(candidates).row_groups < SAMPLE_ROW_GROUPS;
+  auto const card_filter = find_card_filter();
+  auto const candidates  = filters_to_read_first(card_filter, now.device_id);
+  bool const must_count  = !candidates.empty() &&
+                          _counter.counts_of(candidates).row_groups < SAMPLE_ROW_GROUPS &&
+                          !now.share->slices.empty() &&
+                          should_sample_for_two_step(now.share->slices.front(), card_filter, candidates);
   bool const may_submit_all = filters_are_complete && !must_count;
   if (may_submit_all || _flow || now.share->state.is_submitted) {
     return take_share(now, may_submit_all);
@@ -388,13 +399,21 @@ std::vector<std::unique_ptr<cudf::table>> espresso_split_reader::take_share(task
                                                                             bool submits_all)
 {
   std::vector<std::unique_ptr<cudf::table>> parts;
-  std::size_t bytes = 0;
+  std::size_t bytes       = 0;
+  std::int64_t total_rows = 0;
+  std::size_t const zero_copy_min_bytes =
+    std::min(_coalesce_batch_bytes, MIN_ZERO_COPY_BATCH_BYTES);
+  bool submitted_starter_this_turn = false;
+
   while (true) {
     if (submits_all) {
-      if (_ledger.should_submit_more(now.share->state.is_submitted,
-                                     _waiting->has_unsubmitted(),
-                                     LOW_WATERMARK_QUEUED_ROW_GROUPS)) {
-        submit(now, _waiting->next_batch(now.share, MAX_FILES_PER_SUBMISSION));
+      auto const mode = _ledger.next_submission_mode(
+        now.share->state.is_submitted, _waiting->has_unsubmitted(), submitted_starter_this_turn);
+      if (mode == submission_mode::INITIAL_BATCH) {
+        submit(now, _waiting->next_batch(now.share, INITIAL_SUBMISSION_MAX_FILES));
+        submitted_starter_this_turn = true;
+      } else if (mode == submission_mode::ALL_REMAINING) {
+        submit(now, _waiting->next_batch(now.share, ALL_REMAINING_FILES));
       }
     } else if (!now.share->state.is_submitted) {
       submit(now, {now.share});
@@ -402,15 +421,27 @@ std::vector<std::unique_ptr<cudf::table>> espresso_split_reader::take_share(task
 
     _ledger.deduct_early_taken(now.share->state);
 
-    bool const is_full = bytes >= _batch_bytes;
+    // Zero-copy fast path: if the first unpack already produced >= 16 MiB or >= 512K rows, do not
+    // pull extra row groups from later splits or trigger `concatenated()` GPU copies.
+    bool const first_chunk_is_large_enough =
+      parts.size() == 1 &&
+      (bytes >= zero_copy_min_bytes ||
+       (total_rows >= MIN_ZERO_COPY_BATCH_ROWS &&
+        _coalesce_batch_bytes >= MIN_ZERO_COPY_BATCH_BYTES));
+    bool const is_full = first_chunk_is_large_enough || (bytes >= _coalesce_batch_bytes);
     auto const at_most =
       is_full ? now.share->state.row_groups_to_take : _ledger.row_groups_left();
     if (at_most == 0) { break; }
-    auto batch =
-      _flow->take(at_most, is_full ? _batch_bytes : _batch_bytes - bytes, now.stream, now.mr);
+
+    std::size_t const unpack_target_bytes =
+      (parts.empty() && now.share->state.row_groups_to_take > 0)
+        ? std::max(_coalesce_batch_bytes, _split_unpack_bytes)
+        : (is_full ? _coalesce_batch_bytes : _coalesce_batch_bytes - bytes);
+    auto batch = _flow->take(at_most, unpack_target_bytes, now.stream, now.mr);
     _ledger.finish(now.share->state, batch.finished_row_groups);
     if (!_no_rows) { _no_rows = cudf::empty_like(batch.rows->view()); }
     if (batch.rows->num_rows() > 0) {
+      total_rows += batch.rows->num_rows();
       bytes += batch.rows->alloc_size();
       parts.push_back(std::move(batch.rows));
     }
@@ -529,6 +560,18 @@ std::vector<gpu_join_filter> espresso_split_reader::filters_to_read_first(
     flowcsd::espresso_v1222_filtering_joins() == flowcsd::espresso_filtering_joins::SMALL_AND_LARGE;
   if (!is_on || !_join_filters) { return {}; }
   return join_filters_on_gpu(_join_filters->snapshot(), _output_columns, card_filter, device_id);
+}
+
+bool espresso_split_reader::should_sample_for_two_step(
+  row_group_slice const& first_slice,
+  std::optional<flowcsd::espresso_v1222_probe_filter> const& card_filter,
+  std::vector<gpu_join_filter> const& candidates) const
+{
+  if (first_slice.row_group_indices.empty() || !first_slice.file_metadata) { return false; }
+  auto const columns = _plan.columns.data_column_names();
+  auto const profile =
+    read_profile_of_first_row_group(first_slice, columns, _plan.conditions, card_filter);
+  return can_two_step_ever_win(profile, column_positions(candidates, columns));
 }
 
 std::optional<flowcsd::espresso_v1222_key_first_read>

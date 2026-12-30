@@ -99,16 +99,23 @@ TEST_CASE_METHOD(espresso_query_fixture,
                  "Espresso path reads the keys of a large join first",
                  "[integration][espresso_v1222]")
 {
-  // 100 row groups, and 2.5 million build keys: more than the filter on the cards takes.
+  // 100 row groups, 2.5 million build keys (exceeding the 1 MiB card Bloom filter), and four
+  // full-width 64-bit payload columns (~3.75 MiB/RG deferred payload) so two-step reading saves
+  // >= 2 MiB/row-group and beats the BAR1 turnaround ceiling by >= 15%.
   sirius::test::scratch_dir const directory("espresso_large_join");
-  run_ok("COPY (SELECT i AS k, 7 * i AS a, 3 * i AS b FROM range(12288000) t(i)) TO " +
+  run_ok("COPY (SELECT i AS k, "
+         "(i % 2) * 5000000000 + i AS a, "
+         "(i % 2) * 5000000000 + 100000000 + i AS b, "
+         "(i % 2) * 5000000000 + 200000000 + i AS c, "
+         "(i % 2) * 5000000000 + 300000000 + i AS d "
+         "FROM range(12288000) t(i)) TO " +
          directory.file_literal("facts.parquet") + " (FORMAT PARQUET)");
   run_ok("COPY (SELECT i AS k, i % 10 AS kind FROM range(12288000) t(i)) TO " +
          directory.file_literal("dimension.parquet") + " (FORMAT PARQUET)");
-  std::string const query = "SELECT count(*), sum(f.a), sum(f.b) FROM read_parquet(" +
-                            directory.file_literal("facts.parquet") + ") f JOIN read_parquet(" +
-                            directory.file_literal("dimension.parquet") +
-                            ") d ON f.k = d.k WHERE d.kind < 2";
+  std::string const query =
+    "SELECT count(*), sum(f.a), sum(f.b), sum(f.c), sum(f.d) FROM read_parquet(" +
+    directory.file_literal("facts.parquet") + ") f JOIN read_parquet(" +
+    directory.file_literal("dimension.parquet") + ") d ON f.k = d.k WHERE d.kind < 2";
   auto const* const joins = GENERATE("small", "small_and_large");
   INFO("ESPRESSO_V1222_JOIN_FILTERS=" << joins);
   run_ok("SET scan_task_batch_size = 33554432");  // so that the scan has more than its first split

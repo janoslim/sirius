@@ -280,6 +280,32 @@ class card_scan_fixture {
     }
   }
 
+  /// Writes a wide 9-column table (`key`, `ship_day`, `note`, `other_day`, plus five full-width
+  /// 64-bit payload columns `p1..p5` totaling > 4.5 MiB/row-group sent over PCIe) so two-step
+  /// reading physically saves >= 2 MiB/row-group and beats the BAR1 slot-turnaround ceiling by
+  /// >= 15%.
+  void write_wide_payload_table(std::int64_t rows)
+  {
+    sirius::test::scoped_sirius_disable disable_guard;
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection connection(db);
+    _paths = {_directory.file("d0/wide-table.parquet")};
+    std::filesystem::create_directories(_directory.path() / "d0");
+    auto const written = connection.Query(
+      "COPY (SELECT i AS key, i % 100 AS ship_day, "
+      "CASE WHEN i % 2 = 0 THEN 'a' ELSE 'z' END AS note, "
+      "(i % 2) * 5000000000 + i AS other_day, "
+      "(i % 2) * 5000000000 + 100000000 + i AS p1, "
+      "(i % 2) * 5000000000 + 200000000 + i AS p2, "
+      "(i % 2) * 5000000000 + 300000000 + i AS p3, "
+      "(i % 2) * 5000000000 + 400000000 + i AS p4, "
+      "(i % 2) * 5000000000 + 500000000 + i AS p5 "
+      "FROM range(" +
+      std::to_string(rows) + ") t(i)) TO " + sirius::test::sql_literal(_paths.back()) +
+      " (FORMAT PARQUET)");
+    REQUIRE_FALSE(written->HasError());
+  }
+
   struct outcome {
     filter_state state;
     std::unique_ptr<cudf::table> output;
@@ -391,6 +417,44 @@ struct key_range_only final : sirius::op::sirius_dynamic_filter {
   }
 };
 
+std::unique_ptr<scan::parquet_ingestible_table_info> wide_scan_behind_join_filter()
+{
+  auto const build_keys = cudf::sequence(
+    300, cudf::numeric_scalar<std::int64_t>(0), cudf::numeric_scalar<std::int64_t>(10'000));
+  auto join_filters = std::make_shared<sirius::op::sirius_dynamic_filter_set>();
+  auto producer     = join_filters->register_producer({1});
+  join_filters->freeze_registration();
+  REQUIRE(producer.push_filter(
+    1,
+    std::make_shared<sirius::op::sirius_dynamic_in_list_filter>(
+      *build_keys, cudf::get_default_stream(), cudf::get_current_device_resource_ref())));
+  cudf::get_default_stream().sync();
+
+  auto info            = std::make_unique<scan::parquet_ingestible_table_info>();
+  info->names          = {"key", "ship_day", "note", "other_day", "p1", "p2", "p3", "p4", "p5"};
+  info->returned_types = {sirius::logical_type::make(sirius::type_id::BIGINT),
+                          sirius::logical_type::make(sirius::type_id::BIGINT),
+                          sirius::logical_type::make(sirius::type_id::VARCHAR),
+                          sirius::logical_type::make(sirius::type_id::BIGINT),
+                          sirius::logical_type::make(sirius::type_id::BIGINT),
+                          sirius::logical_type::make(sirius::type_id::BIGINT),
+                          sirius::logical_type::make(sirius::type_id::BIGINT),
+                          sirius::logical_type::make(sirius::type_id::BIGINT),
+                          sirius::logical_type::make(sirius::type_id::BIGINT)};
+  for (duckdb::idx_t col = 0; col < info->names.size(); ++col) {
+    info->column_ids.emplace_back(col);
+  }
+  info->projection_ids         = {OTHER_DAY, KEY, SHIP_DAY, 4, 5, 6, 7, 8};
+  info->projected_output_count = 8;
+  info->table_filters          = duckdb::make_uniq<duckdb::TableFilterSet>();
+  info->sirius_dynamic_filters = join_filters;
+  info->table_filters->PushFilter(
+    duckdb::ProjectionIndex(2),
+    sirius::test::constant_filter(duckdb::ExpressionType::COMPARE_LESSTHAN,
+                                  duckdb::Value::BIGINT(90)));
+  return info;
+}
+
 /// The scan of other_day, key and ship_day where ship_day < 90, behind a join filter on the GPU
 /// that keeps the keys 0, 10'000, 20'000, ..., all with ship_day 0.
 std::unique_ptr<scan::parquet_ingestible_table_info> scan_behind_join_filter()
@@ -437,13 +501,13 @@ TEST_CASE_METHOD(card_scan_fixture,
 
 TEST_CASE_METHOD(
   card_scan_fixture,
-  "Espresso scan: once a join filter has been seen to drop rows, its keys come first",
+  "Espresso scan: once a join filter drops enough wide payload bytes, its keys come first",
   "[scan][espresso_v1222]")
 {
   constexpr std::int64_t ROWS = 20 * ROWS_PER_ROW_GROUP;
-  write_table(ROWS);
-  auto info                    = scan_behind_join_filter();
-  info->approximate_batch_size = 12 * bytes_of_row_group(3);
+  write_wide_payload_table(ROWS);
+  auto info                    = wide_scan_behind_join_filter();
+  info->approximate_batch_size = 12 * bytes_of_row_group(8);
   auto const results           = run_splits(std::move(info));
   REQUIRE(results.size() == 2);
   REQUIRE(cards.scans.size() == 2);
@@ -458,13 +522,32 @@ TEST_CASE_METHOD(
   REQUIRE(cards.scans[1].request.key_first);
   CHECK(cards.scans[1].request.key_first->key_columns == strings{"key"});
   REQUIRE(cards.scans[1].request.key_first->extra_first_columns.has_value());
-  CHECK(cards.scans[1].request.projected_columns == strings{"other_day", "key", "ship_day"});
+  CHECK(cards.scans[1].request.projected_columns ==
+        strings{"other_day", "key", "ship_day", "p1", "p2", "p3", "p4", "p5"});
   CHECK(cards.scans[1].rows.passed_cards > 100'000);  // ship_day < 90
   // The build side has every key that is a multiple of 10'000.
   auto const partners = (ROWS - 1) / 10'000 - (first_key - 1) / 10'000;
   CHECK(cards.scans[1].rows.returned == partners);
-  CHECK(results[1].output->num_columns() == 3);
+  CHECK(results[1].output->num_columns() == 8);
   CHECK(results[1].output->num_rows() == partners);
+}
+
+TEST_CASE_METHOD(
+  card_scan_fixture,
+  "Espresso scan: narrow join-filtered scan skips take_alone and launches all cards in one step",
+  "[scan][espresso_v1222]")
+{
+  // Narrow 3-column numeric scan (~1.4 MiB/RG < 2 MiB threshold and below BAR1 turnaround ceiling):
+  // pre-gate `can_two_step_ever_win` returns false, so split 0 does NOT run alone — all splits
+  // share a single one-step card flow immediately!
+  constexpr std::int64_t ROWS = 20 * ROWS_PER_ROW_GROUP;
+  write_table(ROWS);
+  auto info                    = scan_behind_join_filter();
+  info->approximate_batch_size = 12 * bytes_of_row_group(3);
+  auto const results           = run_splits(std::move(info));
+  REQUIRE(results.size() == 2);
+  REQUIRE(cards.scans.size() == 1);
+  CHECK_FALSE(cards.scans[0].request.key_first);
 }
 
 TEST_CASE_METHOD(card_scan_fixture,
@@ -621,29 +704,58 @@ TEST_CASE_METHOD(card_scan_fixture,
 }
 
 TEST_CASE_METHOD(card_scan_fixture,
-                 "Espresso scan: many files are submitted progressively instead of stalling the first task",
+                 "Espresso scan: many files are submitted in two stages (starter 32, then all rest)",
                  "[scan][espresso_v1222]")
 {
-  constexpr int MANY_FILES = 96;
+  constexpr int MANY_FILES          = 96;
   constexpr int ROWS_PER_SMALL_FILE = 1'000;
   write_table(ROWS_PER_SMALL_FILE, MANY_FILES);
   auto info                    = scan_of({KEY}, 1);
   info->approximate_batch_size = 2 * ROWS_PER_SMALL_FILE * sizeof(std::int64_t);
 
-  std::size_t submitted_after_first_split = 0;
-  auto const results = run_splits(std::move(info), 1, [&](std::size_t split) {
+  std::size_t submitted_after_first_split  = 0;
+  std::size_t submitted_after_second_split = 0;
+  auto const results                       = run_splits(std::move(info), 1, [&](std::size_t split) {
     if (split == 1 && !cards.scans.empty()) {
       submitted_after_first_split = cards.scans[0].files.size();
+    }
+    if (split == 2 && !cards.scans.empty()) {
+      submitted_after_second_split = cards.scans[0].files.size();
     }
   });
 
   REQUIRE(cards.scans.size() == 1);
-  // First task submitted only the initial bounded batch (< MANY_FILES) before returning its batch.
-  CHECK(submitted_after_first_split > 0);
-  CHECK(submitted_after_first_split < MANY_FILES);
-  // By the end of the scan, all 96 files were submitted and every row arrived once.
+  // Stage 1: first task submitted only the 32-file starter batch and immediately returned its rows.
+  CHECK(submitted_after_first_split == 32);
+  // Stage 2: second task submitted all remaining 64 files in one bulk call (96 total).
+  CHECK(submitted_after_second_split == MANY_FILES);
   CHECK(cards.scans[0].files.size() == MANY_FILES);
   CHECK(are_all_keys_once(sorted_keys(results), MANY_FILES * ROWS_PER_SMALL_FILE));
+}
+
+TEST_CASE_METHOD(card_scan_fixture,
+                 "Espresso scan: first take >= 16 MiB returns zero-copy without coalescing to 64 MiB",
+                 "[scan][espresso_v1222]")
+{
+  // One `take()` across 8 cards returns 8 row groups * 122,880 rows * 24 B = 22.5 MiB (983,040
+  // rows), which already exceeds both 16 MiB and 524,288 rows. Even with a 90 MiB planner split
+  // target (capped at 64 MiB for coalescing), split 0 must return that single 22.5 MiB table
+  // directly after 1 `take()` instead of looping to coalesce 64 MiB via `concatenated()`.
+  write_table(4 * ROWS_PER_ROW_GROUP, FILES);
+  auto info                    = scan_of({KEY, SHIP_DAY, OTHER_DAY}, 3);
+  info->approximate_batch_size = std::size_t{20} << 20;
+
+  std::size_t takes_after_first_split = 0;
+  auto const results                  = run_splits(std::move(info), 1, [&](std::size_t split) {
+    if (split == 1 && !cards.scans.empty()) {
+      takes_after_first_split = cards.scans[0].takes.size();
+    }
+  });
+  REQUIRE_FALSE(results.empty());
+  CHECK(takes_after_first_split == 1);
+  CHECK(results.front().output->alloc_size() >= (std::size_t{16} << 20));
+  CHECK(results.front().output->alloc_size() < (std::size_t{32} << 20));
+  CHECK(are_all_keys_once(sorted_keys(results), 4 * ROWS_OF_ALL_FILES));
 }
 
 TEST_CASE_METHOD(card_scan_fixture,

@@ -42,6 +42,7 @@ void espresso_row_group_ledger::record_submitted(
     _row_groups_left += card_row_group_counts[i];
   }
   _submitted_row_groups.insert(_submitted_row_groups.end(), added.begin(), added.end());
+  ++_submissions_count;
 }
 
 void espresso_row_group_ledger::deduct_early_taken(split_share_state& share) noexcept
@@ -90,20 +91,25 @@ void espresso_row_group_ledger::reclaim_failed_attempt(
   share.taken.clear();
 }
 
-bool espresso_row_group_ledger::should_submit_more(
+submission_mode espresso_row_group_ledger::next_submission_mode(
   bool current_share_is_submitted,
   bool has_unsubmitted_splits,
-  std::size_t low_watermark_row_groups) const noexcept
+  bool starter_batch_submitted_this_turn) const noexcept
 {
-  if (!current_share_is_submitted) { return true; }
-  return has_unsubmitted_splits && _row_groups_left < low_watermark_row_groups;
+  if (!has_unsubmitted_splits && current_share_is_submitted) { return submission_mode::NONE; }
+  if (_submissions_count == 0) { return submission_mode::INITIAL_BATCH; }
+  if (starter_batch_submitted_this_turn && current_share_is_submitted && _row_groups_left > 0) {
+    return submission_mode::NONE;
+  }
+  return submission_mode::ALL_REMAINING;
 }
 
 void espresso_row_group_ledger::close_flow() noexcept
 {
   _submitted_files.clear();
   _submitted_row_groups.clear();
-  _row_groups_left = 0;
+  _row_groups_left   = 0;
+  _submissions_count = 0;
 }
 
 void espresso_row_group_ledger::reset() noexcept

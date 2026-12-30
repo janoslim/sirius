@@ -27,6 +27,13 @@ struct ledger_file_slice {
   bool operator==(ledger_file_slice const&) const = default;
 };
 
+/// How many unsubmitted splits a task turn should hand to `ScanFlow::submit`.
+enum class submission_mode : std::uint8_t {
+  NONE,           ///< Do not submit now; drain arrived BAR1 slots immediately via `take()`
+  INITIAL_BATCH,  ///< First submission of the flow: send bounded initial files (~32) to start cards
+  ALL_REMAINING,  ///< Second (final) submission: send all remaining files in one batched GPU open
+};
+
 /// Accounting state of one split's share of row groups.
 struct split_share_state {
   bool is_submitted              = false;
@@ -62,11 +69,20 @@ class espresso_row_group_ledger {
   /// Clear all state including `_row_groups_taken_early` when aborting a single-split solo flow.
   void reset() noexcept;
 
-  /// Whether more splits should be submitted now to keep all cards fed without stalling `take()` on
-  /// hundreds of file footers while BAR1 output slots fill up.
-  [[nodiscard]] bool should_submit_more(bool current_share_is_submitted,
-                                        bool has_unsubmitted_splits,
-                                        std::size_t low_watermark_row_groups) const noexcept;
+  /**
+   * Decides whether this loop iteration submits the initial ~32-file starter batch, submits all
+   * remaining files in one shot, or skips submission so `take()` runs immediately (at most 2
+   * submissions per flow instead of dozens of mid-scan synchronous footer opens).
+   * @p starter_batch_submitted_this_turn is true during the task turn that just issued
+   * `INITIAL_BATCH`, preventing that first turn from immediately opening the rest while cards fill
+   * BAR1 slots — unless the starter batch itself has already been completely drained.
+   */
+  [[nodiscard]] submission_mode next_submission_mode(
+    bool current_share_is_submitted,
+    bool has_unsubmitted_splits,
+    bool starter_batch_submitted_this_turn) const noexcept;
+
+  [[nodiscard]] std::size_t submissions_count() const noexcept { return _submissions_count; }
 
   [[nodiscard]] std::size_t row_groups_left() const noexcept { return _row_groups_left; }
   [[nodiscard]] std::size_t row_groups_taken_early() const noexcept
@@ -89,6 +105,7 @@ class espresso_row_group_ledger {
   std::vector<submitted_row_group> _submitted_row_groups;
   std::size_t _row_groups_left        = 0;
   std::size_t _row_groups_taken_early = 0;
+  std::size_t _submissions_count      = 0;
 };
 
 }  // namespace sirius::op::scan

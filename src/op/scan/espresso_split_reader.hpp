@@ -126,6 +126,11 @@ class espresso_split_reader {
   [[nodiscard]] std::optional<flowcsd::espresso_v1222_probe_filter> find_card_filter() const;
   [[nodiscard]] std::vector<gpu_join_filter> filters_to_read_first(
     std::optional<flowcsd::espresso_v1222_probe_filter> const& card_filter, int device_id) const;
+  /// True when at least one candidate in @p candidates can physically win under ideal 0% survival.
+  [[nodiscard]] bool should_sample_for_two_step(
+    row_group_slice const& first_slice,
+    std::optional<flowcsd::espresso_v1222_probe_filter> const& card_filter,
+    std::vector<gpu_join_filter> const& candidates) const;
   /// Null: read all columns at once.
   [[nodiscard]] std::optional<flowcsd::espresso_v1222_key_first_read> choose_key_to_read_first(
     row_group_slice const& first_slice,
@@ -137,7 +142,8 @@ class espresso_split_reader {
   espresso_scan_plan _plan;
   std::vector<std::string> _output_columns;
   std::shared_ptr<sirius::op::sirius_dynamic_filter_set> _join_filters;  ///< Null: no join
-  std::size_t _batch_bytes;
+  std::size_t _split_unpack_bytes;
+  std::size_t _coalesce_batch_bytes;
   std::shared_ptr<espresso_waiting_splits> _waiting;
   join_filter_counter _counter;
 
