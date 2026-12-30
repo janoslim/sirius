@@ -163,3 +163,36 @@ TEST_CASE_METHOD(espresso_query_fixture,
   compare_gpu_vs_cpu(
     "SELECT count(*) FROM part WHERE p_name NOT ILIKE '%Green%' AND length(p_name) < 30");
 }
+
+TEST_CASE_METHOD(espresso_query_fixture,
+                 "Espresso path prefilters UTF-8 string lengths on the cards without losing multilingual answers",
+                 "[integration][espresso_v1222]")
+{
+  sirius::test::scratch_dir const directory("espresso_utf8_length");
+  // Six rows exercising every UTF-8 byte/character boundary for `body <> '' AND LENGTH(body) < 100`:
+  //   0: ''                 (0 chars, 0 bytes)   -> dropped on card
+  //   1: 'abc'              (3 chars, 3 bytes)   -> kept on card & GPU
+  //   2: 99 x U+AC00 ('가') (99 chars, 297 bytes)-> kept on card & GPU
+  //   3: 100 x U+AC00 ('가')(100 chars, 300 bytes)-> kept on card (<= 396 B), dropped by GPU residual
+  //   4: 99 x U+1F600       (99 chars, 396 bytes)-> kept on card & GPU
+  //   5: 500 x 'x'          (500 chars, 500 bytes)-> dropped on card (> 396 B) before reaching GPU
+  run_ok("COPY (SELECT * FROM (VALUES "
+         "(''), "
+         "('abc'), "
+         "(repeat('가', 99)), "
+         "(repeat('가', 100)), "
+         "(repeat('\xF0\x9F\x98\x80', 99)), "
+         "(repeat('x', 500))"
+         ") AS t(body)) TO " +
+         directory.file_literal("comments.parquet") + " (FORMAT PARQUET)");
+
+  cards.scans.clear();
+  compare_gpu_vs_cpu("SELECT body, COUNT(*) AS cnt FROM read_parquet(" +
+                     directory.file_literal("comments.parquet") +
+                     ") WHERE body <> '' AND LENGTH(body) < 100 "
+                     "GROUP BY body ORDER BY cnt DESC, body ASC");
+  REQUIRE(cards.scans.size() == 1);
+  CHECK(cards.scans.front().rows.in_row_groups == 6);
+  // Both '' and the 500-byte string are dropped on the card; only the 4 strings in [1..396] bytes arrive.
+  CHECK(cards.scans.front().rows.passed_cards == 4);
+}

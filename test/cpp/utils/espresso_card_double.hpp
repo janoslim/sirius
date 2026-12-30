@@ -35,6 +35,7 @@
 #include <cudf/io/parquet.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
+#include <cudf/strings/attributes.hpp>
 #include <cudf/strings/case.hpp>
 #include <cudf/strings/contains.hpp>
 #include <cudf/table/table.hpp>
@@ -401,6 +402,33 @@ class espresso_card_double {
       auto one = cudf::strings::like(text, pattern, "\\", stream, mr);
       any =
         any ? combine(cudf::binary_operator::LOGICAL_OR, *any, *one, stream, mr) : std::move(one);
+    }
+    if (match.least_bytes > 0u || match.most_bytes.has_value()) {
+      auto const byte_counts =
+        cudf::strings::count_bytes(cudf::strings_column_view(column), stream, mr);
+      auto const boolean = cudf::data_type{cudf::type_id::BOOL8};
+      if (match.least_bytes > 0u) {
+        auto const at_least = cudf::binary_operation(
+          *byte_counts,
+          cudf::numeric_scalar<cudf::size_type>(
+            static_cast<cudf::size_type>(match.least_bytes), true, stream),
+          cudf::binary_operator::GREATER_EQUAL,
+          boolean,
+          stream,
+          mr);
+        any = combine(cudf::binary_operator::LOGICAL_AND, *any, *at_least, stream, mr);
+      }
+      if (match.most_bytes.has_value()) {
+        auto const at_most = cudf::binary_operation(
+          *byte_counts,
+          cudf::numeric_scalar<cudf::size_type>(
+            static_cast<cudf::size_type>(*match.most_bytes), true, stream),
+          cudf::binary_operator::LESS_EQUAL,
+          boolean,
+          stream,
+          mr);
+        any = combine(cudf::binary_operator::LOGICAL_AND, *any, *at_most, stream, mr);
+      }
     }
     return match.negate ? cudf::unary_operation(*any, cudf::unary_operator::NOT, stream, mr)
                         : std::move(any);

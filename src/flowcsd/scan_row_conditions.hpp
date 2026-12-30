@@ -9,10 +9,15 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace sirius::flowcsd {
+
+/// Hardware string byte-length limits in ScanPassBeat0 (scan_request_if.sv:263-264).
+constexpr std::uint32_t TEXT_MAX_LEAST_BYTES = (1u << 20) - 1u;
+constexpr std::uint32_t TEXT_MAX_MOST_BYTES  = (1u << 24) - 1u;
 
 /// Rows whose stored integer lies in [low, high], both ends included; low > high selects nothing.
 /// Stored integer: DATE = days since 1970-01-01, TIMESTAMP = microseconds, DECIMAL = unscaled
@@ -29,8 +34,10 @@ struct number_range_condition {
 struct string_match_condition {
   std::string column;
   std::vector<std::string> like_patterns;
-  bool negate    = false;
-  bool fold_case = false;
+  bool negate                       = false;
+  bool fold_case                    = false;
+  std::uint32_t least_bytes         = 0u;
+  std::optional<std::uint32_t> most_bytes{};
 
   bool operator==(string_match_condition const&) const = default;
 };

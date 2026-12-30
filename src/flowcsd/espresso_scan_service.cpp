@@ -72,7 +72,12 @@ std::vector<card::NamedStringPredicate> to_string_predicates(scan_row_conditions
 {
   std::vector<card::NamedStringPredicate> predicates;
   for (auto const& match : conditions.string_matches) {
-    predicates.push_back({match.column, match.like_patterns, match.negate, match.fold_case});
+    predicates.push_back({match.column,
+                          match.like_patterns,
+                          match.negate,
+                          match.fold_case,
+                          match.least_bytes,
+                          match.most_bytes});
   }
   return predicates;
 }

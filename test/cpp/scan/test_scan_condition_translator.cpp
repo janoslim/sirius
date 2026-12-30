@@ -455,7 +455,7 @@ TEST_CASE("translate_scan_filter: conditions the device cannot answer exactly ar
   expect_kept("u > 10");  // values from 2^31 look negative to a signed comparison
   expect_kept("wide > 10");
   expect_kept("f > 0.5");
-  expect_kept("length(s) < 100");
+  expect_kept("length(s) >= 0");
   expect_kept("substring(s, 2, 2) = '13'");
   expect_kept("s > 'a'");
   expect_kept("s < s2");
@@ -488,7 +488,82 @@ TEST_CASE("translate_scan_filter: a kept condition does not hold back the others
   CHECK(kept_count(result) == 2);
   REQUIRE(result.for_device.number_ranges.size() == 1);
   CHECK(result.for_device.number_ranges[0].column == "b");
-  REQUIRE(result.for_device.string_matches.size() == 1);
+  // Both `s = 'x'` and the UTF-8 byte-length prefilter `[0, 396]` go to the device.
+  CHECK(result.for_device.string_matches.size() == 2);
+}
+
+TEST_CASE("translate_scan_filter: string length comparisons push sound byte-length bounds",
+          "[scan][espresso_v1222]")
+{
+  // UTF-8 code points occupy 1..4 bytes, so `length(s) < 100` (<= 99 characters) sends the sound
+  // byte-length superset `[0, 396]` as a positive `LIKE '%'` pass while keeping `length(s) < 100`
+  // in `kept` for exact GPU evaluation on multilingual strings.
+  {
+    auto const q80_like = translate("s <> '' AND length(s) < 100");
+    CHECK(kept_count(q80_like) == 1);
+    REQUIRE(q80_like.for_device.string_matches.size() == 2);
+    auto const& not_empty = q80_like.for_device.string_matches[0];
+    CHECK(not_empty.column == "s");
+    CHECK(not_empty.like_patterns == std::vector<std::string>{""});
+    CHECK(not_empty.negate);
+    CHECK(not_empty.least_bytes == 0);
+    CHECK_FALSE(not_empty.most_bytes.has_value());
+
+    auto const& byte_bound = q80_like.for_device.string_matches[1];
+    CHECK(byte_bound.column == "s");
+    CHECK(byte_bound.like_patterns == std::vector<std::string>{"%"});
+    CHECK_FALSE(byte_bound.negate);
+    CHECK(byte_bound.least_bytes == 0);
+    REQUIRE(byte_bound.most_bytes.has_value());
+    CHECK(*byte_bound.most_bytes == 396);
+  }
+
+  // Reversed comparison (`100 > length(s)`) and `char_length` produce the same `[0, 396]` bound.
+  for (char const* sql : {"100 > length(s)", "char_length(s) <= 99"}) {
+    INFO(sql);
+    auto const result = translate(sql);
+    CHECK(kept_count(result) == 1);
+    REQUIRE(result.for_device.string_matches.size() == 1);
+    CHECK(result.for_device.string_matches[0].least_bytes == 0);
+    CHECK(result.for_device.string_matches[0].most_bytes == std::optional<std::uint32_t>{396});
+  }
+
+  // Lower and upper length bounds on the same column merge into one positive `LIKE '%'` pass.
+  {
+    auto const merged = translate("length(s) > 10 AND length(s) <= 50");
+    CHECK(kept_count(merged) == 2);
+    REQUIRE(merged.for_device.string_matches.size() == 1);
+    CHECK(merged.for_device.string_matches[0].least_bytes == 11);
+    CHECK(merged.for_device.string_matches[0].most_bytes == std::optional<std::uint32_t>{200});
+  }
+
+  // Lower bound exceeding the 20-bit hardware `text_least_len` field (1,048,575) clamps soundly.
+  {
+    auto const clamped = translate("length(s) >= 2000000");
+    CHECK(kept_count(clamped) == 1);
+    REQUIRE(clamped.for_device.string_matches.size() == 1);
+    CHECK(clamped.for_device.string_matches[0].least_bytes == (1u << 20) - 1u);
+    CHECK_FALSE(clamped.for_device.string_matches[0].most_bytes.has_value());
+  }
+
+  // Contradictory negative length (`length(s) < 0`) becomes an empty byte range (`[1, 0]`).
+  {
+    auto const empty = translate("length(s) < 0");
+    CHECK(kept_count(empty) == 0);
+    REQUIRE(empty.for_device.string_matches.size() == 1);
+    REQUIRE(empty.for_device.string_matches[0].most_bytes.has_value());
+    CHECK(empty.for_device.string_matches[0].least_bytes >
+          *empty.for_device.string_matches[0].most_bytes);
+  }
+
+  // `strlen(s)` counts UTF-8 bytes directly, so within hardware limits it needs no GPU residual.
+  {
+    auto const exact_bytes = translate("strlen(s) >= 5 AND strlen(s) < 80");
+    CHECK(kept_count(exact_bytes) == 0);
+    REQUIRE(exact_bytes.for_device.string_matches.size() == 1);
+    CHECK(exact_bytes.for_device.string_matches[0].least_bytes == 5);
+    CHECK(exact_bytes.for_device.string_matches[0].most_bytes == std::optional<std::uint32_t>{79});
+  }
 }
 
 TEST_CASE("translate_scan_filter: a hint is translated, or dropped when it cannot be",

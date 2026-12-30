@@ -355,6 +355,84 @@ std::optional<string_match_condition> any_part_match(Expression const& conjunct)
   return match;
 }
 
+struct string_byte_length_bound {
+  string_match_condition device_condition;
+  bool keep_residual_on_gpu = false;
+};
+
+/// Translate `LENGTH(col) <op> constant` (UTF-8 characters, 1..4 bytes each -> sound byte superset
+/// `[lo, 4 * hi]` + GPU residual) and `STRLEN(col) <op> constant` (exact UTF-8 byte count).
+std::optional<string_byte_length_bound> string_length_bound(Expression const& conjunct)
+{
+  if (!BoundComparisonExpression::IsComparison(conjunct)) { return std::nullopt; }
+  auto const& cmp     = conjunct.Cast<BoundFunctionExpression>();
+  auto comparison     = cmp.GetExpressionType();
+  auto const* subject = &BoundComparisonExpression::Left(cmp);
+  auto const* value   = &BoundComparisonExpression::Right(cmp);
+  if (subject->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+    std::swap(subject, value);
+    comparison = duckdb::FlipComparisonExpression(comparison);
+  }
+  if (value->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+      subject->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+    return std::nullopt;
+  }
+
+  auto const& fn = subject->Cast<BoundFunctionExpression>();
+  if (fn.GetChildren().size() != 1 || !is_column(*fn.GetChildren().front()) ||
+      fn.GetReturnType().id() != duckdb::LogicalTypeId::BIGINT) {
+    return std::nullopt;
+  }
+  auto const name         = fn.Function().GetName().GetIdentifierName();
+  bool const counts_bytes = (name == "strlen");
+  bool const counts_chars =
+    (name == "length" || name == "char_length" || name == "character_length");
+  if (!counts_bytes && !counts_chars) { return std::nullopt; }
+
+  auto const as_bigint_comparison = BoundComparisonExpression::Create(
+    comparison,
+    duckdb::make_uniq<duckdb::BoundReferenceExpression>(duckdb::LogicalType::BIGINT, 0ULL),
+    value->Copy());
+  auto const range =
+    op::exact_stored_range(*as_bigint_comparison, sirius::logical_type::make(sirius::type_id::BIGINT));
+  if (!range) { return std::nullopt; }
+
+  // Negative or empty length ranges match no string; `[1, 0]` rejects every string on the card.
+  if (range->lo > range->hi || range->hi < 0) {
+    return string_byte_length_bound{
+      .device_condition     = {.like_patterns = {"%"}, .least_bytes = 1u, .most_bytes = 0u},
+      .keep_residual_on_gpu = false};
+  }
+
+  constexpr auto kInt64Max               = std::numeric_limits<std::int64_t>::max();
+  std::uint64_t const low_units          = static_cast<std::uint64_t>(std::max<std::int64_t>(0, range->lo));
+  bool const lower_clamped               = low_units > TEXT_MAX_LEAST_BYTES;
+  std::uint32_t const least_bytes        = lower_clamped ? TEXT_MAX_LEAST_BYTES
+                                                         : static_cast<std::uint32_t>(low_units);
+  std::uint64_t const max_bytes_per_unit = counts_bytes ? 1ULL : 4ULL;
+  bool const has_upper                   = range->hi < kInt64Max;
+  bool const upper_fits =
+    has_upper && static_cast<std::uint64_t>(range->hi) <= (TEXT_MAX_MOST_BYTES / max_bytes_per_unit);
+  bool const upper_clamped = has_upper && !upper_fits;
+  std::optional<std::uint32_t> const most_bytes =
+    upper_fits ? std::optional<std::uint32_t>(
+                   static_cast<std::uint32_t>(static_cast<std::uint64_t>(range->hi) * max_bytes_per_unit))
+               : std::nullopt;
+
+  // `[0, unbounded)` filters no non-NULL string; avoid spending a card pass on a no-op bound.
+  if (least_bytes == 0u && !most_bytes.has_value()) { return std::nullopt; }
+
+  return string_byte_length_bound{
+    .device_condition     = {.like_patterns = {"%"}, .least_bytes = least_bytes, .most_bytes = most_bytes},
+    .keep_residual_on_gpu = counts_chars || lower_clamped || upper_clamped};
+}
+
+bool is_pure_byte_length_pass(string_match_condition const& match, std::string const& column)
+{
+  return match.column == column && !match.negate && !match.fold_case &&
+         match.like_patterns.size() == 1 && match.like_patterns.front() == "%";
+}
+
 /// Any of the string shapes above, or NOT around one. NOT leaves NULL as NULL, which passes
 /// neither.
 std::optional<string_match_condition> string_match(Expression const& conjunct)
@@ -400,6 +478,8 @@ class column_filter_translator {
       _result.for_device.not_null_columns.push_back(_name);
     } else if (auto const range = number_range(conjunct, _type)) {
       add_number_range(_result.for_device.number_ranges, _name, *range);
+    } else if (_type.is_varchar() && translate_string_length(conjunct)) {
+      return;
     } else if (!(_type.is_varchar() && send(string_match(conjunct)))) {
       keep(conjunct);
     }
@@ -438,6 +518,32 @@ class column_filter_translator {
                                                          Between::UpperBound(between).Copy());
     translate(*lower);
     translate(*upper);
+  }
+
+  /// Push a sound byte-length bound to the device and keep the GPU residual when required.
+  bool translate_string_length(Expression const& conjunct)
+  {
+    auto bound = string_length_bound(conjunct);
+    if (!bound) { return false; }
+    bound->device_condition.column = _name;
+    if (!_device_accepts(bound->device_condition)) { return false; }
+
+    auto& sent          = _result.for_device.string_matches;
+    auto const existing = std::ranges::find_if(
+      sent, [&](auto const& item) { return is_pure_byte_length_pass(item, _name); });
+    if (existing == sent.end()) {
+      sent.push_back(std::move(bound->device_condition));
+    } else {
+      existing->least_bytes = std::max(existing->least_bytes, bound->device_condition.least_bytes);
+      if (bound->device_condition.most_bytes) {
+        existing->most_bytes =
+          existing->most_bytes
+            ? std::min(*existing->most_bytes, *bound->device_condition.most_bytes)
+            : bound->device_condition.most_bytes;
+      }
+    }
+    if (bound->keep_residual_on_gpu) { keep(conjunct); }
+    return true;
   }
 
   /// Give @p match to the device; false when there is none or the device refuses it.

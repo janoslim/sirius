@@ -20,7 +20,9 @@ bool espresso_cards_accept(string_match_condition const& condition)
 {
   return espresso::v1222::card_supports_string_predicate({.like_patterns = condition.like_patterns,
                                                           .negate        = condition.negate,
-                                                          .fold_case     = condition.fold_case});
+                                                          .fold_case     = condition.fold_case,
+                                                          .least_bytes   = condition.least_bytes,
+                                                          .most_bytes    = condition.most_bytes});
 }
 
 void register_espresso_v1222_scan_opener(espresso_v1222_scan_opener_fn opener)
