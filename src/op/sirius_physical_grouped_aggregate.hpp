@@ -109,6 +109,9 @@ class sirius_physical_grouped_aggregate : public sirius_physical_operator {
   /// Parallel to cudf_aggregates: true for the SUM of a wide integer SUM or AVG
   /// (see wide_integer_sum_mask), whose partial result may be DECIMAL128.
   std::vector<bool> cudf_aggregate_is_wide_integer_sum;
+  /// Only footer-proven DECIMAL32 inputs may bypass restoration for SUM/MIN/MAX. Their
+  /// partials must regain the native width. Empty for ordinary plans; EMPTY for other slots.
+  std::vector<cudf::data_type> footer_partial_types;
 
   /// Max groups in the previous batch for a widened BIGINT SUM to be summed as two INT64 halves
   /// instead of over DECIMAL128. From a group-count sweep on an RTX PRO 6000: the halves win up to

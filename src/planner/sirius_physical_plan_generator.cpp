@@ -479,6 +479,9 @@ void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info
 
   info->approximate_batch_size = op_params.scan_task_batch_size;
   info->read_views             = scan_op.read_views;
+  if (scan_op.has_physical_overrides()) {
+    info->planned_output_physical_types = scan_op.get_physical_types();
+  }
 }
 
 std::unique_ptr<sirius::op::scan::parquet_ingestible_table_info> build_parquet_table_info(

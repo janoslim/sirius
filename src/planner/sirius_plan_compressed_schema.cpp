@@ -395,8 +395,8 @@ void propagate_compressed_schema(duckdb::unique_ptr<sirius::op::sirius_physical_
     case sirius::op::SiriusPhysicalOperatorType::HASH_GROUP_BY: {
       // Bare-reference group keys may stay narrow: cudf::groupby receives them as raw views and
       // grouping is pure equality, which narrowing preserves (same values, family, and decimal
-      // scale). Value-sensitive aggregate inputs must be native so their kernels retain the native
-      // accumulation/result width. Each ineligible shape breaks to the native boundary below.
+      // scale). Only the footer-proven slots below can restore a value after aggregation.
+      // Each ineligible shape breaks to the native boundary below.
       if (slot->children.size() != 1) { break; }
       auto& aggregate = slot->Cast<sirius::op::sirius_physical_grouped_aggregate>();
       if (aggregate.has_grouping_sets()) { break; }
@@ -420,13 +420,13 @@ void propagate_compressed_schema(duckdb::unique_ptr<sirius::op::sirius_physical_
       }
       if (!consistent) { break; }
 
-      // Every child column read by a value-sensitive aggregate must be native. COUNT_ALL carries a
-      // placeholder input index and COUNT_VALID reads only the validity mask, so neither constrains
-      // its input's value carrier.
+      // Keep the original restore boundary for pinned carriers. Only the narrowing policy
+      // knows which plain aggregate slots read an Espresso decimal directly.
       std::unordered_set<std::size_t> aggregate_inputs;
       for (std::size_t i = 0; i < aggregate.cudf_aggregates.size(); ++i) {
-        if (aggregate.cudf_aggregates[i] == cudf::aggregation::Kind::COUNT_ALL ||
-            aggregate.cudf_aggregates[i] == cudf::aggregation::Kind::COUNT_VALID) {
+        auto const kind = aggregate.cudf_aggregates[i];
+        if (kind == cudf::aggregation::Kind::COUNT_ALL ||
+            kind == cudf::aggregation::Kind::COUNT_VALID) {
           continue;
         }
         if (i < aggregate.cudf_aggregate_struct_col_indices.size() &&
@@ -437,6 +437,10 @@ void propagate_compressed_schema(duckdb::unique_ptr<sirius::op::sirius_physical_
           continue;
         }
         if (i < aggregate.cudf_aggregate_idx.size() && aggregate.cudf_aggregate_idx[i] >= 0) {
+          if (i < aggregate.footer_partial_types.size() &&
+              aggregate.footer_partial_types[i].id() != cudf::type_id::EMPTY) {
+            continue;
+          }
           aggregate_inputs.insert(static_cast<std::size_t>(aggregate.cudf_aggregate_idx[i]));
         }
       }

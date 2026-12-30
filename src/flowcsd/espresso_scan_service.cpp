@@ -114,8 +114,9 @@ card::ScanDispatchRequest to_dispatch_request(espresso_v1222_scan_request const&
   dispatch.projected_columns = request.projected_columns;
   dispatch.predicates        = to_number_predicates(request.row_filter.conditions);
   dispatch.string_predicates = to_string_predicates(request.row_filter.conditions);
-  dispatch.bloom             = to_bloom_filter(request.row_filter.join_filter);
-  dispatch.key_first         = to_key_first_read(request.key_first);
+  dispatch.bloom                 = to_bloom_filter(request.row_filter.join_filter);
+  dispatch.key_first             = to_key_first_read(request.key_first);
+  dispatch.override_output_types = request.override_output_types;
   return dispatch;
 }
 

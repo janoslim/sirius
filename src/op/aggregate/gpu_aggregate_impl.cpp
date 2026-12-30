@@ -177,7 +177,8 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
   const std::vector<bool>& aggregate_is_wide_integer_sum                   = {},
   bool split_wide_integer_sums                                             = false,
   bool enable_low_cardinality_groupby                                      = true,
-  std::vector<std::unique_ptr<cudf::column>>* encoded_keys                 = nullptr)
+  std::vector<std::unique_ptr<cudf::column>>* encoded_keys                 = nullptr,
+  std::span<cudf::data_type const> expected_partial_types                  = {})
 {
   // Sanity check
   if (aggregates.size() != aggregate_idx.size()) {
@@ -245,7 +246,7 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
                 [](std::vector<int> const& struct_cols) { return !struct_cols.empty(); });
   if (carried_idx.empty() && enable_low_cardinality_groupby && !any_struct_aggregate) {
     if (auto result = try_low_cardinality_groupby(
-          input_table, group_idx, aggregates, aggregate_idx, stream, mr)) {
+          input_table, group_idx, aggregates, aggregate_idx, stream, mr, expected_partial_types)) {
       SIRIUS_LOG_DEBUG("local_grouped_agg: low-cardinality path rows={} groups={}",
                        input_table.num_rows(),
                        result->num_rows());
@@ -628,6 +629,16 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
         aggregation_result.results[k] =
           cudf::cast(aggregation_result.results[k]->view(), original_type, stream, mr);
       }
+      // Restore only a narrower decimal at the same scale. In particular, the INT64 slot of
+      // AVG(BIGINT) can hold a DECIMAL128 partial that must survive intact until the merge.
+      if (output_idx[j] < expected_partial_types.size()) {
+        auto const expected = expected_partial_types[output_idx[j]];
+        if (expected.id() != cudf::type_id::EMPTY && cudf::is_fixed_point(expected) &&
+            sirius::can_restore_to(aggregation_result.results[k]->type(), expected)) {
+          aggregation_result.results[k] =
+            cudf::cast(aggregation_result.results[k]->view(), expected, stream, mr);
+        }
+      }
       size_t output_col_id       = layout.partial_column(output_idx[j]);
       output_cols[output_col_id] = std::move(aggregation_result.results[k]);
     }
@@ -901,7 +912,8 @@ std::shared_ptr<cucascade::data_batch> gpu_aggregate_impl::local_grouped_aggrega
   const std::vector<bool>& aggregate_is_wide_integer_sum,
   bool split_wide_integer_sums,
   cudf::size_type* num_groups,
-  bool enable_low_cardinality_groupby)
+  bool enable_low_cardinality_groupby,
+  std::span<cudf::data_type const> expected_partial_types)
 {
   auto output_table = grouped_aggregate_table(get_cudf_table_view(input),
                                               group_idx,
@@ -915,7 +927,9 @@ std::shared_ptr<cucascade::data_batch> gpu_aggregate_impl::local_grouped_aggrega
                                               aggregate_input_max_abs,
                                               aggregate_is_wide_integer_sum,
                                               split_wide_integer_sums,
-                                              enable_low_cardinality_groupby);
+                                              enable_low_cardinality_groupby,
+                                              nullptr,
+                                              expected_partial_types);
   if (num_groups != nullptr) { *num_groups = output_table->num_rows(); }
   // The low-cardinality path gathers a dictionary carrier key as-is; the carrier ends here.
   std::vector<std::size_t> decode_keys;

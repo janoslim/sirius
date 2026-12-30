@@ -238,7 +238,8 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate::execute(
       cudf_aggregate_is_wide_integer_sum,
       split_wide_sums,
       &num_groups,
-      operator_options().enable_low_cardinality_groupby);
+      operator_options().enable_low_cardinality_groupby,
+      footer_partial_types);
     _last_batch_groups.store(num_groups, std::memory_order_relaxed);
     if (complete_groups && input.whole_row_groups()) {
       result = drop_failed_complete_groups(std::move(result), stream, *space);
