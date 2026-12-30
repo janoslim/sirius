@@ -1321,20 +1321,10 @@ parquet_scan_core::~parquet_scan_core() = default;
 //===----------------------------------------------------------------------===//
 std::unique_ptr<batch_coalescer> parquet_scan_core::create_batch_coalescer() const
 {
-  // A split of a card scan is about as large as what one take() of the cards returns, so that a
-  // task gets its table in one piece and does not join several with cudf::concatenate.
-  // Basis of 96 MiB [reported by Main from the CUPTI trace of job 6986, TPC-H SF1000 Q1, not
-  // measured again here]: a split of 386 MB held 10 row groups (460 MiB decoded, 46 MiB each),
-  // one take() returned 2 to 3 of them (92 to 138 MiB), and the tasks joined the rest, 6,005
-  // concatenations and 106 GB of copies in that query. 96 MiB is two such row groups. The value
-  // depends on the size of a row group and of a BAR1 result slot, not on a table or query; to be
-  // confirmed by the concatenation count of the next card run.
-  constexpr std::size_t ESPRESSO_CARD_SPLIT_TARGET_BYTES = std::size_t{96} << 20;
-  std::size_t const split_target_bytes =
-    _espresso_reader ? std::min(_info->approximate_batch_size, ESPRESSO_CARD_SPLIT_TARGET_BYTES)
-                     : _info->approximate_batch_size;
+  // Keep the engine's split size: it determines aggregate fanout and the sample for
+  // two-step reads. The card reader limits each unpack independently of this split.
   return std::make_unique<parquet_batch_coalescer>(
-    split_target_bytes,
+    _info->approximate_batch_size,
     _reader_options,
     _plan,
     _info->contract_id,
