@@ -137,11 +137,24 @@ __global__ void find_groups_kernel(key_columns keys,
  * block's totals as 128-bit values. Slot layout per warp: `[group][column]`, where the last
  * column is the row count.
  */
+struct sum_column_device_view {
+  void const* data   = nullptr;
+  uint8_t byte_width = 8;
+
+  __device__ inline int64_t load(int64_t row_idx) const
+  {
+    if (byte_width == 4) {
+      return static_cast<int64_t>(static_cast<int32_t const*>(data)[row_idx]);
+    }
+    return static_cast<int64_t const*>(data)[row_idx];
+  }
+};
+
 __global__ void aggregate_kernel(key_columns keys,
                                  int64_t num_rows,
                                  uint8_t const* group_of_code,
                                  int num_groups,
-                                 int64_t const* const* sum_columns,
+                                 sum_column_device_view const* sum_columns,
                                  int num_sum_columns,
                                  int64_t max_abs_value,
                                  __int128_t* block_totals,
@@ -161,7 +174,7 @@ __global__ void aggregate_kernel(key_columns keys,
     int const group                       = group_of_code[validated_row_code(keys, row_idx)];
     unsigned long long* const group_slots = warp_copy + group * (num_sum_columns + 1);
     for (int column_idx = 0; column_idx < num_sum_columns; ++column_idx) {
-      int64_t const value = sum_columns[column_idx][row_idx];
+      int64_t const value = sum_columns[column_idx].load(row_idx);
       if (value > max_abs_value || value < -max_abs_value) { atomicOr(overflow_flag, 1); }
       atomicAdd(&group_slots[column_idx], static_cast<unsigned long long>(value));
     }
@@ -214,7 +227,7 @@ __global__ void __launch_bounds__(block_size)
   aggregate_columns_kernel(uint8_t const* group_ids,
                            int64_t num_rows,
                            int num_groups,
-                           int64_t const* const* sum_columns,
+                           sum_column_device_view const* sum_columns,
                            int num_sum_columns,
                            int64_t max_abs_value,
                            __int128_t* block_totals,
@@ -226,14 +239,14 @@ __global__ void __launch_bounds__(block_size)
   int const slots_per_copy = num_groups * (num_sum_columns + 1);
   bool overflow            = false;
   for (int column_idx = 0; column_idx <= num_sum_columns; ++column_idx) {
-    bool const is_count             = column_idx == num_sum_columns;
-    int64_t const* const column     = is_count ? nullptr : sum_columns[column_idx];
-    int64_t accumulators[MaxGroups] = {};
+    bool const is_count                   = column_idx == num_sum_columns;
+    sum_column_device_view const column   = is_count ? sum_column_device_view{} : sum_columns[column_idx];
+    int64_t accumulators[MaxGroups]       = {};
     for (int64_t row_idx = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
          row_idx < num_rows;
          row_idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
       int const group     = group_ids[row_idx];
-      int64_t const value = is_count ? 1 : column[row_idx];
+      int64_t const value = is_count ? 1 : column.load(row_idx);
       overflow |= value > max_abs_value || value < -max_abs_value;
 #pragma unroll
       for (int group_idx = 0; group_idx < MaxGroups; ++group_idx) {
@@ -309,7 +322,8 @@ std::unique_ptr<cudf::table> try_low_cardinality_groupby(
   std::vector<cudf::aggregation::Kind> const& aggregates,
   std::vector<int> const& aggregate_idx,
   ::cuda::stream_ref stream,
-  ::cuda::mr::device_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr,
+  std::span<cudf::data_type const> expected_partial_types)
 {
   int64_t const num_rows = input.num_rows();
   if (num_rows == 0 || num_rows >= std::numeric_limits<int32_t>::max() || group_idx.empty() ||
@@ -349,8 +363,14 @@ std::unique_ptr<cudf::table> try_low_cardinality_groupby(
     switch (aggregates[agg_idx]) {
       case cudf::aggregation::Kind::SUM: {
         auto const type_id = column.type().id();
-        if ((type_id != cudf::type_id::DECIMAL64 && type_id != cudf::type_id::INT64) ||
-            column.has_nulls()) {
+        // Only footer-proven DECIMAL64 values stored at four bytes share the DECIMAL128
+        // output contract. Native DECIMAL32 and INTEGER still use the general path.
+        bool const footer_decimal =
+          type_id == cudf::type_id::DECIMAL32 && agg_idx < expected_partial_types.size() &&
+          expected_partial_types[agg_idx] ==
+            cudf::data_type{cudf::type_id::DECIMAL128, column.type().scale()};
+        if ((type_id != cudf::type_id::DECIMAL64 && type_id != cudf::type_id::INT64 &&
+             !footer_decimal) || column.has_nulls()) {
           return nullptr;
         }
         auto const found =
@@ -439,16 +459,21 @@ std::unique_ptr<cudf::table> try_low_cardinality_groupby(
                                 code_space,
                                 cudaMemcpyHostToDevice,
                                 stream.get()));
-  std::vector<int64_t const*> host_sum_columns;
+  std::vector<sum_column_device_view> host_sum_columns;
+  host_sum_columns.reserve(sum_column_ids.size());
   for (int column_id : sum_column_ids) {
     auto const& column = input.column(column_id);
-    host_sum_columns.push_back(column.data<int64_t>());
+    bool const is_4b   = column.type().id() == cudf::type_id::DECIMAL32;
+    host_sum_columns.push_back(
+      {.data       = is_4b ? static_cast<void const*>(column.data<int32_t>())
+                           : static_cast<void const*>(column.data<int64_t>()),
+       .byte_width = static_cast<uint8_t>(is_4b ? 4 : 8)});
   }
-  rmm::device_uvector<int64_t const*> sum_columns(num_sum_columns, stream, mr);
+  rmm::device_uvector<sum_column_device_view> sum_columns(num_sum_columns, stream, mr);
   if (num_sum_columns > 0) {
     CUDF_CUDA_TRY(cudaMemcpyAsync(sum_columns.data(),
                                   host_sum_columns.data(),
-                                  num_sum_columns * sizeof(int64_t const*),
+                                  num_sum_columns * sizeof(sum_column_device_view),
                                   cudaMemcpyHostToDevice,
                                   stream.get()));
   }
@@ -523,16 +548,16 @@ std::unique_ptr<cudf::table> try_low_cardinality_groupby(
 
   int const slot_stride = num_sum_columns + 1;
   for (std::size_t agg_idx = 0; agg_idx < aggregates.size(); ++agg_idx) {
-    auto const input_type     = input.column(aggregate_idx[agg_idx]).type();
-    bool const is_decimal_sum = aggregates[agg_idx] == cudf::aggregation::Kind::SUM &&
-                                input_type.id() == cudf::type_id::DECIMAL64;
+    auto const input_type = input.column(aggregate_idx[agg_idx]).type();
+    bool const is_decimal_sum =
+      aggregates[agg_idx] == cudf::aggregation::Kind::SUM && cudf::is_fixed_point(input_type);
     cudf::data_type const output_type =
       is_decimal_sum ? cudf::data_type{cudf::type_id::DECIMAL128, input_type.scale()}
                      : cudf::data_type{cudf::type_id::INT64};
-    auto output              = is_decimal_sum
-                                 ? cudf::make_fixed_point_column(
+    auto output = is_decimal_sum
+                    ? cudf::make_fixed_point_column(
                         output_type, num_groups, cudf::mask_state::UNALLOCATED, stream, mr)
-                                 : cudf::make_numeric_column(
+                    : cudf::make_numeric_column(
                         output_type, num_groups, cudf::mask_state::UNALLOCATED, stream, mr);
     int const extract_blocks = (num_groups + block_size - 1) / block_size;
     if (is_decimal_sum) {

@@ -986,6 +986,51 @@ local_sum_result local_wide_sum(std::vector<int32_t> const& keys,
 
 }  // namespace
 
+TEST_CASE("decimal carrier restoration preserves a widened BIGINT average partial",
+          "[aggregate][wide_integer_sum][parquet_footer_narrowing]")
+{
+  using Kind = cudf::aggregation::Kind;
+  auto* space       = sirius::test::operator_utils::get_default_gpu_space();
+  auto const stream = cudf::get_default_stream();
+  constexpr int64_t large = 4'000'000'000'000'000'000;
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(i32({1, 1, 1, 1, 1}));
+  columns.push_back(i64({large, large, large, large, large}));
+  columns.push_back(d32({kMax32, kMax32, -1, 2, 3}));
+  auto batch = sirius::make_data_batch(cudf::table(std::move(columns)), *space, stream, {});
+
+  // AVG's declared INT64 sum slot is not a bound on the actual partial. Test both the
+  // split and the direct DECIMAL128 path beside a decimal whose partial does need widening.
+  bool const split = GENERATE(false, true);
+  auto const bigint = cudf::data_type{cudf::type_id::INT64};
+  auto const decimal = cudf::data_type{cudf::type_id::DECIMAL128, -2};
+  std::vector<cudf::data_type> const expected{bigint, bigint, decimal};
+  auto out = sirius::op::gpu_aggregate_impl::local_grouped_aggregate(
+    batch->to_read_only(),
+    {0},
+    {Kind::SUM, Kind::COUNT_VALID, Kind::SUM},
+    {1, 1, 2},
+    {},
+    {},
+    {},
+    stream,
+    *space,
+    {},
+    {},
+    {true, false, false},
+    split,
+    nullptr,
+    false,
+    expected);
+
+  auto const view = sirius::get_cudf_table_view(*out);
+  REQUIRE(view.num_rows() == 1);
+  REQUIRE(view.column(1).type() == wide_integer_sum_type());
+  CHECK(to_host_128(view.column(1))[0] == __int128_t{5} * large);
+  REQUIRE(view.column(3).type() == decimal);
+  CHECK(to_host_128(view.column(3))[0] == __int128_t{2} * kMax32 + 4);
+}
+
 TEST_CASE(
   "wide integer sum - a grouped aggregate gives the same exact sums with or without the "
   "split",

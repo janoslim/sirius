@@ -69,10 +69,15 @@ class espresso_waiting_splits {
   /// at the front if it is not yet submitted. Only called under `_turn_mutex`.
   [[nodiscard]] std::vector<std::shared_ptr<espresso_split_share>> next_batch(
     std::shared_ptr<espresso_split_share> const& required_first, std::size_t max_files);
+  /// Record that @p share has started its first turn (idempotent across retries).
+  void mark_entered(espresso_split_share& share) noexcept;
+  /// Number of registered splits that have not yet started any turn.
+  [[nodiscard]] std::size_t unentered_count() noexcept;
 
  private:
   std::mutex _mutex;
   std::vector<std::shared_ptr<espresso_split_share>> _splits;
+  std::size_t _unentered_splits = 0;
 };
 
 class espresso_split_reader {

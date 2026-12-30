@@ -87,7 +87,8 @@ EspressoStageLog::~EspressoStageLog()
     ClockPair const end = read_both_clocks();
     _file
       << "card,ssd_read_begin_ns,ssd_read_end_ns,engine_begin_ns,engine_end_ns,transfer_begin_ns,"
-         "transfer_end_ns,ssd_read_bytes,transferred_bytes\n";
+         "transfer_end_ns,ssd_read_bytes,transferred_bytes,request_seen_ns,input_slots_taken_ns,"
+         "reads_completed_ns,output_slot_taken_ns,result_read_ns,landing_blocked_ns\n";
     for (auto const& request : _requests) {
       card::StageTimes const& times = request.times;
       _file << request.card_id;
@@ -99,7 +100,17 @@ EspressoStageLog::~EspressoStageLog()
                                          times.transfer_end}) {
         _file << ',' << to_host_clock(gpu_ns, _start, end);
       }
-      _file << ',' << request.ssd_read_bytes << ',' << request.transferred_bytes << '\n';
+      _file << ',' << request.ssd_read_bytes << ',' << request.transferred_bytes;
+      // Keep individual handoffs on the same clock as the stages, including a zero for no slot wait.
+      for (auto const gpu_ns : {times.request_seen,
+                                times.input_slots_taken,
+                                times.reads_completed,
+                                times.output_slot_taken,
+                                times.result_read,
+                                times.landing_blocked}) {
+        _file << ',' << to_host_clock(gpu_ns, _start, end);
+      }
+      _file << '\n';
     }
   } catch (std::exception const& error) {
     // A destructor must not throw. The reader of the file stops when the header is missing.

@@ -18,6 +18,8 @@
 // The double drops every row that fails a condition it was given, so a condition or join filter
 // that reaches the wrong scan or column changes the answer.
 
+#include "codegen/jit/nvrtc_compiler.hpp"
+
 #include <catch.hpp>
 #include <util/env_guard.hpp>
 #include <utils/espresso_card_double.hpp>
@@ -84,6 +86,79 @@ TEST_CASE_METHOD(espresso_query_fixture,
   check_tpch_answers();
   // Some join must have sent its Bloom filter, or this test says nothing about that.
   CHECK(cards.rows_dropped_by_join_filters > 0);
+}
+
+TEST_CASE_METHOD(espresso_query_fixture,
+                 "Espresso path compiles and loads no kernel while it answers TPC-H",
+                 "[integration][espresso_v1222]")
+{
+  // The card kernels run while a query is answered. A kernel that is compiled or loaded then
+  // (nvrtcCompileProgram, cuLibraryLoadData) would wait for them, and each query is a new process.
+  auto const before = codegen::jit::compile_stats();
+  check_tpch_answers();
+  auto const after = codegen::jit::compile_stats();
+  CHECK(after.compiles == before.compiles);
+  CHECK(after.loads == before.loads);
+
+  auto const narrowed_scans = std::ranges::count_if(
+    cards.scans, [](auto const& scan) { return !scan.request.override_output_types.empty(); });
+  WARN("scans that asked the cards for 4-byte columns: " << narrowed_scans << " of "
+                                                         << cards.scans.size());
+}
+
+TEST_CASE_METHOD(espresso_query_fixture,
+                 "Espresso narrows comparison and decimal inputs only without expression JIT",
+                 "[integration][espresso_v1222][parquet_footer_narrowing]")
+{
+  sirius::test::scratch_dir const directory("espresso_carriers");
+  auto const file = directory.file_literal("values.parquet");
+  run_ok("COPY (SELECT i AS k, ((i - 8) * 1000000)::DECIMAL(15,2) AS amount "
+         "FROM range(16) t(i)) TO " + file + " (FORMAT PARQUET)");
+  std::string const strategy = GENERATE("ast_interpret", "materialize", "ast_jit", "nvrtc_jit");
+  CAPTURE(strategy);
+  run_ok("SET expression_evaluator_strategy = '" + strategy + "'");
+  run_ok("SET enable_compressed_materialization = true");
+  cards.scans.clear();
+
+  // The comparison is projected, not a pushed-down scan predicate. Each decimal fits INT32
+  // unscaled but the sums on both sides exceed that width.
+  compare_gpu_vs_cpu("SELECT k < 8 AS small_key, sum(amount), min(amount), max(amount) "
+                     "FROM read_parquet(" + file + ") GROUP BY k < 8");
+  REQUIRE(cards.scans.size() == 1);
+  auto const& carriers = cards.scans.front().request.override_output_types;
+  if (strategy == "ast_jit" || strategy == "nvrtc_jit") {
+    CHECK(carriers.empty());
+  } else {
+    CHECK(std::ranges::count(carriers, cudf::data_type{cudf::type_id::INT32}) == 1);
+    CHECK(std::ranges::count(carriers, cudf::data_type{cudf::type_id::DECIMAL32, -2}) == 1);
+  }
+}
+
+TEST_CASE_METHOD(espresso_query_fixture,
+                 "Espresso waits for all footer bounds and preserves a wide decimal beside a narrow one",
+                 "[integration][espresso_v1222][parquet_footer_narrowing]")
+{
+  sirius::test::scratch_dir const directory("espresso_parallel_bounds");
+  // Eight files trigger parallel footer reads. Only the last file vetoes narrowing of v.
+  std::string files;
+  for (int i = 0; i < 8; ++i) {
+    auto const path = directory.file_literal(std::to_string(i) + ".parquet");
+    auto const offset = i == 7 ? "3000000" : "0";
+    run_ok("COPY (SELECT (i % 2)::INTEGER AS g, i::DECIMAL(15,2) AS amount, (i + " +
+           std::string(offset) + ")::DECIMAL(16,3) AS v FROM range(4) t(i)) TO " +
+           path + " (FORMAT PARQUET)");
+    files += (i == 0 ? "" : ", ") + path;
+  }
+  run_ok("SET expression_evaluator_strategy = 'ast_interpret'");
+  run_ok("SET enable_compressed_materialization = true");
+  cards.scans.clear();
+  compare_gpu_vs_cpu("SELECT g, sum(amount), max(v) FROM read_parquet([" + files + "]) GROUP BY g");
+  REQUIRE_FALSE(cards.scans.empty());
+  for (auto const& scan : cards.scans) {
+    auto const& carriers = scan.request.override_output_types;
+    CHECK(std::ranges::count(carriers, cudf::data_type{cudf::type_id::DECIMAL32, -2}) == 1);
+    CHECK(std::ranges::count(carriers, cudf::data_type{cudf::type_id::EMPTY}) == 2);
+  }
 }
 
 TEST_CASE_METHOD(espresso_query_fixture,

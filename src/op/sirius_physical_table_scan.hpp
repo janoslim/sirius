@@ -163,6 +163,11 @@ class sirius_physical_table_scan : public sirius_physical_operator {
   //! planner's `apply_tier_narrowing_policy`) additionally check `has_physical_overrides()`.
   //! Host-tier-backed and never-sidecared scans leave it false.
   bool sidecar_from_gpu_tier_pin = false;
+  /// The narrow carriers come from the footer statistics of an unpinned Parquet scan (see
+  /// parquet_footer_narrowing.hpp). The narrowing policy keeps only those that no expression reads:
+  /// an expression over a narrowed column would need either an 8-byte temporary copy or a kernel
+  /// compiled while the query runs, and the SmartSSD path allows neither.
+  bool sidecar_from_parquet_footer = false;
 
   //! The physical sidecar marks unpinned DuckDB-native columns the reader returns as
   //! DICTIONARY32. Like a GPU-tier pin's, such a carrier costs nothing to produce, so the tier

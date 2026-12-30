@@ -15,6 +15,8 @@
 #include "op/scan/scan_filter_analysis.hpp"
 #include "op/scan/scan_plan.hpp"
 
+#include <cudf/types.hpp>
+
 #include <string>
 #include <vector>
 
@@ -27,6 +29,8 @@ struct espresso_scan_plan {
   flowcsd::scan_row_conditions conditions;
   /// The columns that the cards return, and the scan output made of them.
   scan_plan columns;
+  /// Narrowed physical output carriers 1-to-1 with `columns.data_columns`, or empty when native.
+  std::vector<cudf::data_type> data_column_physical_types;
   /// The conditions left for the engine, over `columns`. Empty: the rows are final.
   residual_filter kept;
 };

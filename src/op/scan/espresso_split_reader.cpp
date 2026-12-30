@@ -5,6 +5,7 @@
 #include "expression_evaluator/query_caches.hpp"
 #include "flowcsd/espresso_settings.hpp"
 #include "log/logging.hpp"
+#include "memory/size_arithmetic.hpp"
 #include "op/scan/parquet_schema_mapping.hpp"
 
 #include <cudf/concatenate.hpp>
@@ -44,13 +45,30 @@ constexpr std::size_t ALL_REMAINING_FILES          = std::numeric_limits<std::si
 /// Zero-copy vs small-batch coalescing thresholds:
 /// - When the first `_flow->take` table already holds >= 512K rows or >= 16 MiB (and covers this
 ///   split's own due row groups), return it directly with 0 GPU `concatenated()` copies.
-/// - Single-call unpack cap (128 MiB) lets one `SlotUnpacker` launch unpack all arrived row groups
-///   of a typical split without splitting or allocating a 384 MiB buffer.
+/// - The first unpack targets the split's planned decode working set, capped at 128 MiB.
 /// - Only small post-filter chunks (< 512K rows and < 16 MiB) coalesce across splits up to 64 MiB.
 constexpr cudf::size_type MIN_ZERO_COPY_BATCH_ROWS  = 524'288;
 constexpr std::size_t MIN_ZERO_COPY_BATCH_BYTES     = std::size_t{16} << 20;
 constexpr std::size_t MAX_SINGLE_UNPACK_BATCH_BYTES = std::size_t{128} << 20;
 constexpr std::size_t MAX_COALESCED_BATCH_BYTES     = std::size_t{64} << 20;
+
+/// How many row groups a task may hand on per task that has not begun (see
+/// espresso_row_group_ledger::defer_remaining_share). One take() returns two to three row groups
+/// [reported by Main from the CUPTI trace of job 6986], so a later task takes at most about one
+/// take() more than its own share, and never the hundreds that an unbounded hand-over would leave
+/// to the last task.
+constexpr std::size_t MAX_DEFERRED_ROW_GROUPS_PER_WAITING_SPLIT = 2;
+
+/// Use the coalescer's per-slice estimates. The cards return whole groups in completion order,
+/// so this byte target is approximate even when the group count is exact.
+std::size_t first_unpack_bytes(espresso_split_share const& share, std::size_t limit)
+{
+  std::size_t planned_bytes = 0;
+  for (auto const& slice : share.slices) {
+    planned_bytes = memory::saturating_add(planned_bytes, slice.estimated_decode_working_bytes);
+  }
+  return planned_bytes == 0 ? limit : std::min(limit, planned_bytes);
+}
 
 /// Ratio between FOR tile payload + descriptor bytes and uncompressed delta/dictionary bytes on
 /// sorted or locally clustered numeric columns [calibrated on simulated_kernel_18.tsv].
@@ -246,7 +264,22 @@ std::shared_ptr<espresso_split_share> espresso_waiting_splits::add(
   split->slices = std::move(slices);
   std::lock_guard const lock(_mutex);
   _splits.push_back(split);
+  ++_unentered_splits;
   return split;
+}
+
+void espresso_waiting_splits::mark_entered(espresso_split_share& share) noexcept
+{
+  if (share.state.has_entered_turn) { return; }
+  share.state.has_entered_turn = true;
+  std::lock_guard const lock(_mutex);
+  if (_unentered_splits > 0) { --_unentered_splits; }
+}
+
+std::size_t espresso_waiting_splits::unentered_count() noexcept
+{
+  std::lock_guard const lock(_mutex);
+  return _unentered_splits;
 }
 
 bool espresso_waiting_splits::has_unsubmitted()
@@ -337,6 +370,7 @@ std::optional<owning_table_view> espresso_split_reader::read(
 /// The row groups for the task of @p now as one or more tables; empty if none is left for it.
 std::vector<std::unique_ptr<cudf::table>> espresso_split_reader::take_rows(task_turn const& now)
 {
+  _waiting->mark_entered(*now.share);
   if (!now.share->state.taken.empty()) { submit_again(now); }
 
   // The conditions of a flow are fixed when it begins. So the cards get all splits only after the
@@ -386,21 +420,23 @@ std::vector<std::unique_ptr<cudf::table>> espresso_split_reader::take_alone(
     // The flow holds nothing but this split, so the next attempt begins anew.
     _flow.reset();
     _ledger.reset();
-    now.share->state = {};
+    bool const entered                  = now.share->state.has_entered_turn;
+    now.share->state                    = {};
+    now.share->state.has_entered_turn   = entered;
     throw;
   }
   return parts;
 }
 
-/// Takes at least the share of the task, and more until its table is as large as a batch: the cards
-/// may leave few rows of a row group. Splits are submitted in bounded file batches so `take()`
-/// starts draining BAR1 output slots immediately instead of waiting on all file footers at once.
+/// Start with the task's settled share. Only a small first table may borrow from later tasks.
+/// Submit files in stages so `take()` can drain BAR1 slots before all footers have been read.
 std::vector<std::unique_ptr<cudf::table>> espresso_split_reader::take_share(task_turn const& now,
                                                                             bool submits_all)
 {
   std::vector<std::unique_ptr<cudf::table>> parts;
-  std::size_t bytes       = 0;
-  std::int64_t total_rows = 0;
+  auto& state                     = now.share->state;
+  std::size_t bytes               = 0;
+  bool first_table_is_small       = false;
   std::size_t const zero_copy_min_bytes =
     std::min(_coalesce_batch_bytes, MIN_ZERO_COPY_BATCH_BYTES);
   bool submitted_starter_this_turn = false;
@@ -419,32 +455,41 @@ std::vector<std::unique_ptr<cudf::table>> espresso_split_reader::take_share(task
       submit(now, {now.share});
     }
 
-    _ledger.deduct_early_taken(now.share->state);
+    // A retry requeues lost groups and clears taken. Claim once per attempt, even if a take
+    // returns no rows. The last task must claim all deferred groups even in a sampling turn.
+    bool const first_take = state.taken.empty();
+    if (first_take) { _ledger.claim_deferred(state, _waiting->unentered_count()); }
 
-    // Zero-copy fast path: if the first unpack already produced >= 16 MiB or >= 512K rows, do not
-    // pull extra row groups from later splits or trigger `concatenated()` GPU copies.
-    bool const first_chunk_is_large_enough =
-      parts.size() == 1 &&
-      (bytes >= zero_copy_min_bytes ||
-       (total_rows >= MIN_ZERO_COPY_BATCH_ROWS &&
-        _coalesce_batch_bytes >= MIN_ZERO_COPY_BATCH_BYTES));
-    bool const is_full = first_chunk_is_large_enough || (bytes >= _coalesce_batch_bytes);
-    auto const at_most =
-      is_full ? now.share->state.row_groups_to_take : _ledger.row_groups_left();
+    // An already borrowed share has no first take. A large first table may still owe groups
+    // that did not fit in the handover bound; finishing them must not enable borrowing.
+    bool const coalescing = first_table_is_small && bytes < _coalesce_batch_bytes;
+    auto const at_most    = coalescing ? _ledger.row_groups_left() : state.row_groups_to_take;
     if (at_most == 0) { break; }
 
-    std::size_t const unpack_target_bytes =
-      (parts.empty() && now.share->state.row_groups_to_take > 0)
-        ? std::max(_coalesce_batch_bytes, _split_unpack_bytes)
-        : (is_full ? _coalesce_batch_bytes : _coalesce_batch_bytes - bytes);
-    auto batch = _flow->take(at_most, unpack_target_bytes, now.stream, now.mr);
-    _ledger.finish(now.share->state, batch.finished_row_groups);
-    if (!_no_rows) { _no_rows = cudf::empty_like(batch.rows->view()); }
-    if (batch.rows->num_rows() > 0) {
-      total_rows += batch.rows->num_rows();
-      bytes += batch.rows->alloc_size();
-      parts.push_back(std::move(batch.rows));
+    std::size_t unpack_target_bytes = _coalesce_batch_bytes;
+    if (first_take) {
+      unpack_target_bytes = first_unpack_bytes(*now.share, _split_unpack_bytes);
+    } else if (coalescing) {
+      unpack_target_bytes -= bytes;
     }
+    auto batch = _flow->take(at_most, unpack_target_bytes, now.stream, now.mr);
+    _ledger.finish(state, batch.finished_row_groups);
+    if (!_no_rows) { _no_rows = cudf::empty_like(batch.rows->view()); }
+    if (batch.rows->num_rows() == 0) { continue; }
+
+    bytes += batch.rows->alloc_size();
+    if (parts.empty()) {
+      bool const enough_rows = batch.rows->num_rows() >= MIN_ZERO_COPY_BATCH_ROWS &&
+                               _coalesce_batch_bytes >= MIN_ZERO_COPY_BATCH_BYTES;
+      first_table_is_small = bytes < zero_copy_min_bytes && !enough_rows;
+      // A solo flow must drain its own share; a shared flow can pass on a bounded remainder
+      // to return the first table without a concatenate.
+      if (submits_all && !first_table_is_small) {
+        _ledger.defer_remaining_share(
+          state, _waiting->unentered_count(), MAX_DEFERRED_ROW_GROUPS_PER_WAITING_SPLIT);
+      }
+    }
+    parts.push_back(std::move(batch.rows));
   }
   bool const all_splits_submitted = !submits_all || !_waiting->has_unsubmitted();
   if (_flow && _ledger.row_groups_left() == 0 && all_splits_submitted) { end_flow(); }
@@ -536,8 +581,9 @@ void espresso_split_reader::end_flow()
 flowcsd::espresso_v1222_scan_request espresso_split_reader::make_request(task_turn const& now)
 {
   flowcsd::espresso_v1222_scan_request request{
-    .projected_columns = _plan.columns.data_column_names(),
-    .row_filter        = {.conditions = _plan.conditions, .join_filter = find_card_filter()}};
+    .projected_columns     = _plan.columns.data_column_names(),
+    .row_filter            = {.conditions = _plan.conditions, .join_filter = find_card_filter()},
+    .override_output_types = _plan.data_column_physical_types};
   auto const candidates = filters_to_read_first(request.row_filter.join_filter, now.device_id);
   request.key_first     = choose_key_to_read_first(now.share->slices.front(),
                                                request.row_filter.join_filter,

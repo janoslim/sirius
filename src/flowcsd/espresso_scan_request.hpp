@@ -62,6 +62,7 @@ struct espresso_v1222_scan_request {
   std::vector<std::string> projected_columns;  // empty = all columns
   espresso_v1222_row_filter row_filter;
   std::optional<espresso_v1222_key_first_read> key_first;  // empty = all columns at once
+  std::vector<cudf::data_type> override_output_types;      // optional 1-to-1 with projected_columns
 };
 
 /** Rows of whole row groups. */

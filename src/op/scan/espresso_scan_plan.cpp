@@ -1,8 +1,11 @@
 /** Implementation of make_espresso_scan_plan. */
 #include "op/scan/espresso_scan_plan.hpp"
 
+#include "cudf/cudf_utils.hpp"
 #include "expression/ast/from_duckdb.hpp"
 #include "expression/ast/node.hpp"
+#include "helper/numeric_narrowing.hpp"
+#include "helper/type_conversions.hpp"
 #include "log/logging.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "op/scan/scan_utils.hpp"
@@ -194,11 +197,38 @@ espresso_scan_plan make_espresso_scan_plan(parquet_ingestible_table_info const& 
   auto columns = needed_columns(table, filter.kept);
   log_division(filter, columns);
 
+  std::vector<cudf::data_type> data_column_physical_types;
+  if (!table.planned_output_physical_types.empty() &&
+      table.planned_output_physical_types.size() == columns.output_layout.size()) {
+    for (std::size_t out_idx = 0; out_idx < columns.output_layout.size(); ++out_idx) {
+      auto const& entry = columns.output_layout[out_idx];
+      if (entry.source != scan_plan::output_entry::DATA || entry.idx >= columns.data_columns.size()) {
+        continue;
+      }
+      auto const planned = table.planned_output_physical_types[out_idx];
+      if (planned.id() != cudf::type_id::INT32 && planned.id() != cudf::type_id::DECIMAL32) {
+        continue;
+      }
+      auto const primary_idx = columns.data_columns[entry.idx].primary_idx;
+      auto const native = sirius::require_cudf_type(table.returned_types.at(primary_idx));
+      if (!sirius::can_narrow_to(native, planned)) { continue; }
+
+      // The cards label raw values without converting them. EMPTY preserves the selected
+      // file's own type (including its decimal scale) for every other column.
+      if (data_column_physical_types.empty()) {
+        data_column_physical_types.resize(columns.data_columns.size(),
+                                          cudf::data_type{cudf::type_id::EMPTY});
+      }
+      data_column_physical_types[entry.idx] = planned;
+    }
+  }
+
   auto kept = decompose_table_filters(
     filter.kept, table.column_ids, table.returned_types, columns.batch_position_by_column_id);
-  return {.conditions = std::move(filter.for_device),
-          .columns    = std::move(columns),
-          .kept       = residual_filter(std::move(kept), {})};
+  return {.conditions                 = std::move(filter.for_device),
+          .columns                    = std::move(columns),
+          .data_column_physical_types = std::move(data_column_physical_types),
+          .kept                       = residual_filter(std::move(kept), {})};
 }
 
 duckdb::TableFilterSet conditions_for_the_engine(duckdb::TableFilterSet const& filters)

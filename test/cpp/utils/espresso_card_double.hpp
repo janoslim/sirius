@@ -272,6 +272,19 @@ class espresso_card_double {
       }
       passed = cudf::apply_boolean_mask(left.table->view(), *keep, stream, mr);
     }
+    if (!request.override_output_types.empty()) {
+      if (request.override_output_types.size() != static_cast<std::size_t>(passed->num_columns())) {
+        throw std::runtime_error("espresso_card_double: override_output_types width mismatch");
+      }
+      auto cols = passed->release();
+      for (std::size_t i = 0; i < cols.size(); ++i) {
+        auto const target = request.override_output_types[i];
+        if (target.id() != cudf::type_id::EMPTY && cols[i]->type() != target) {
+          cols[i] = cudf::cast(cols[i]->view(), target, stream, mr);
+        }
+      }
+      passed = std::make_unique<cudf::table>(std::move(cols));
+    }
     one.rows.returned += passed->num_rows();
     return passed;
   }

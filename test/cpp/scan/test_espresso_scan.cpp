@@ -139,6 +139,27 @@ TEST_CASE("Espresso scan: a filtered column that is also output stays", "[scan][
   CHECK(plan.kept.empty());
 }
 
+TEST_CASE("Espresso scan: only a narrowed output overrides the file's physical type",
+          "[scan][espresso_v1222][parquet_footer_narrowing]")
+{
+  auto info = scan_of({SHIP_DAY, KEY, NOTE}, 2);
+  // An output-only decimal can have a different scale in the selected file. The card must
+  // preserve that scale until the reader converts the values to the declared type.
+  info->returned_types[SHIP_DAY] = sirius::logical_type::make_decimal(16, 3);
+  add_note_filter(*info);
+  auto const decimal = cudf::data_type{cudf::type_id::DECIMAL64, -3};
+  auto const narrow  = cudf::data_type{cudf::type_id::INT32};
+  auto const file_type = cudf::data_type{cudf::type_id::EMPTY};
+  info->planned_output_physical_types = {decimal, narrow};
+  auto const plan = scan::make_espresso_scan_plan(*info, accept_all);
+  REQUIRE(plan.columns.data_column_names() == strings{"ship_day", "key", "note"});
+  CHECK(plan.data_column_physical_types ==
+        std::vector<cudf::data_type>{file_type, narrow, file_type});
+
+  info->planned_output_physical_types[1] = cudf::data_type{cudf::type_id::INT64};
+  CHECK(scan::make_espresso_scan_plan(*info, accept_all).data_column_physical_types.empty());
+}
+
 TEST_CASE("Espresso scan: only the columns of the remaining conditions come along",
           "[scan][espresso_v1222]")
 {
@@ -618,8 +639,12 @@ TEST_CASE_METHOD(card_scan_fixture,
   auto const results = run_splits(std::move(info));
 
   auto const has_rows = [](outcome const& result) { return result.output->num_rows() > 0; };
-  CHECK(results.size() >= FILES / 2);
+  REQUIRE(results.size() >= FILES / 2);
+  // The first task borrowed the second task's entire share, but did not drain the cards.
+  CHECK(results.front().output->num_rows() > 0);
+  CHECK(results[1].output->num_rows() == 0);
   // A fifth of 24 row groups fills at most two tables and a half.
+  CHECK(std::ranges::count_if(results, has_rows) >= 2);
   CHECK(std::ranges::count_if(results, has_rows) <= 3);
   CHECK(results.back().output->num_columns() == 1);
   CHECK(are_all_keys_once(sorted_keys(results), ROWS_OF_ALL_FILES, 20));
@@ -731,16 +756,15 @@ TEST_CASE_METHOD(card_scan_fixture,
 }
 
 TEST_CASE_METHOD(card_scan_fixture,
-                 "Espresso scan: first take >= 16 MiB returns zero-copy without coalescing to 64 MiB",
+                 "Espresso scan: a large first take returns only the planned share in one table",
                  "[scan][espresso_v1222]")
 {
-  // One `take()` across 8 cards returns 8 row groups * 122,880 rows * 24 B = 22.5 MiB (983,040
-  // rows), which already exceeds both 16 MiB and 524,288 rows. Even with a 90 MiB planner split
-  // target (capped at 64 MiB for coalescing), split 0 must return that single 22.5 MiB table
-  // directly after 1 `take()` instead of looping to coalesce 64 MiB via `concatenated()`.
+  // All eight cards have work. Return one full share without borrowing the next group.
+  constexpr std::size_t budget = std::size_t{20} << 20;
+  constexpr std::size_t group_bytes = bytes_of_row_group(3);
   write_table(4 * ROWS_PER_ROW_GROUP, FILES);
   auto info                    = scan_of({KEY, SHIP_DAY, OTHER_DAY}, 3);
-  info->approximate_batch_size = std::size_t{20} << 20;
+  info->approximate_batch_size = budget;
 
   std::size_t takes_after_first_split = 0;
   auto const results                  = run_splits(std::move(info), 1, [&](std::size_t split) {
@@ -750,9 +774,28 @@ TEST_CASE_METHOD(card_scan_fixture,
   });
   REQUIRE_FALSE(results.empty());
   CHECK(takes_after_first_split == 1);
-  CHECK(results.front().output->alloc_size() >= (std::size_t{16} << 20));
-  CHECK(results.front().output->alloc_size() < (std::size_t{32} << 20));
+  auto const& first = *results.front().output;
+  CHECK(first.num_rows() % ROWS_PER_ROW_GROUP == 0);
+  CHECK(first.alloc_size() <= budget);
+  CHECK(first.alloc_size() + group_bytes > budget);
   CHECK(are_all_keys_once(sorted_keys(results), 4 * ROWS_OF_ALL_FILES));
+}
+
+TEST_CASE_METHOD(card_scan_fixture,
+                 "Espresso scan: finishing a large share does not start borrowing again",
+                 "[scan][espresso_v1222]")
+{
+  // Two shares of 12 groups. After the first eight, only two can be deferred to the last
+  // task. The required second take must not turn the first task into a small-result coalescer.
+  write_table(ROWS_PER_ROW_GROUP, FILES);
+  auto info                    = scan_of({KEY, SHIP_DAY, OTHER_DAY}, 3);
+  info->approximate_batch_size = std::size_t{35} << 20;
+
+  auto const results = run_splits(std::move(info));
+  REQUIRE(results.size() == 2);
+  CHECK(results.front().output->num_rows() == 10 * ROWS_PER_ROW_GROUP);
+  CHECK(results.back().output->num_rows() == 14 * ROWS_PER_ROW_GROUP);
+  CHECK(are_all_keys_once(sorted_keys(results), ROWS_OF_ALL_FILES));
 }
 
 TEST_CASE_METHOD(card_scan_fixture,

@@ -158,6 +158,8 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   /// the ingestible's metadata scan operates one file at a time and does no batching.
   std::size_t approximate_batch_size = sirius::config::DEFAULT_SCAN_TASK_BATCH_SIZE;
   std::size_t projected_output_count = 0;
+  /// Planned output physical carriers (post compressed-schema passes), 1-to-1 with scan outputs.
+  std::vector<cudf::data_type> planned_output_physical_types;
   /// Schema (P-space) indices of value-delete keys, already reachable through @ref column_ids
   /// and @ref projection_ids. The plan gives those the query does not output the DELETE_KEY role.
   std::vector<std::size_t> delete_key_primary_indices;

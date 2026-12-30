@@ -24,6 +24,7 @@
 #include <cuda/stream>
 
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace sirius::op {
@@ -51,6 +52,7 @@ std::unique_ptr<cudf::table> try_low_cardinality_groupby(
   std::vector<cudf::aggregation::Kind> const& aggregates,
   std::vector<int> const& aggregate_idx,
   ::cuda::stream_ref stream,
-  ::cuda::mr::device_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr,
+  std::span<cudf::data_type const> expected_partial_types = {});
 
 }  // namespace sirius::op

@@ -8,7 +8,8 @@
  * Input  : CardRequestRecord values of the finished scans.
  * Output : one CSV line per request, written when the log is destroyed:
  *          card, <stage>_begin_ns and <stage>_end_ns for ssd_read, engine and transfer,
- *          ssd_read_bytes, transferred_bytes
+ *          ssd_read_bytes, transferred_bytes, then request arrival, input reservation, read completion,
+ *          output reservation, result sizing and the first blocked GPU slot check (0 if never blocked).
  */
 #pragma once
 

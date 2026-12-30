@@ -37,6 +37,7 @@ enum class submission_mode : std::uint8_t {
 /// Accounting state of one split's share of row groups.
 struct split_share_state {
   bool is_submitted              = false;
+  bool has_entered_turn          = false;
   std::size_t row_groups_to_take = 0;
   /// Row groups already taken by the current attempt of this split's task (1 row group per entry).
   std::vector<ledger_file_slice> taken{};
@@ -51,6 +52,19 @@ class espresso_row_group_ledger {
 
   /// Deduct from @p share any row groups that earlier tasks took beyond their own share.
   void deduct_early_taken(split_share_state& share) noexcept;
+
+  /// Claim deferred row groups for @p share; when @p unentered_splits == 0, claims all remaining
+  /// deferred row groups so the final split drains the ledger completely.
+  void claim_deferred(split_share_state& share, std::size_t unentered_splits) noexcept;
+
+  /// Hand row groups that @p share still has to take to the tasks that have not begun, so that
+  /// this task can return its first table without `cudf::concatenate`. At most
+  /// @p max_deferred_per_waiting_split row groups per waiting task are ever handed on in total;
+  /// what is over stays with @p share. So no task, the last one included, takes more than its own
+  /// share plus that many row groups.
+  void defer_remaining_share(split_share_state& share,
+                             std::size_t unentered_splits,
+                             std::size_t max_deferred_per_waiting_split) noexcept;
 
   /// Mark the global submission positions @p finished_indices as delivered to @p share. Throws if
   /// @p finished_indices is empty, out of range, exceeds row_groups_left(), or names an already
@@ -89,6 +103,7 @@ class espresso_row_group_ledger {
   {
     return _row_groups_taken_early;
   }
+  [[nodiscard]] std::size_t deferred_row_groups() const noexcept { return _deferred_row_groups; }
 
  private:
   struct submitted_file {
@@ -105,6 +120,7 @@ class espresso_row_group_ledger {
   std::vector<submitted_row_group> _submitted_row_groups;
   std::size_t _row_groups_left        = 0;
   std::size_t _row_groups_taken_early = 0;
+  std::size_t _deferred_row_groups    = 0;
   std::size_t _submissions_count      = 0;
 };
 

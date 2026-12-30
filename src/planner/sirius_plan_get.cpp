@@ -41,6 +41,7 @@
 #include "exec/stream_plan_bindings.hpp"
 #include "expression/ast/from_duckdb.hpp"
 #include "expression/ast/node.hpp"
+#include "expression_evaluator/expression_evaluator_strategy.hpp"
 #include "flowcsd/espresso_scan_request.hpp"
 #include "flowcsd/espresso_settings.hpp"
 #include "flowcsd/scan_condition_translator.hpp"
@@ -51,6 +52,7 @@
 #include "op/scan/duckdb_mvcc_visibility.hpp"
 #include "op/scan/generator/generate_function.hpp"
 #include "op/scan/iceberg_metadata_reader.hpp"
+#include "op/scan/parquet_footer_narrowing.hpp"
 #include "op/scan/parquet_scan_types.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_generator.hpp"
@@ -73,6 +75,7 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -665,6 +668,104 @@ void reject_untranslatable_table_filter(duckdb::TableFilter const& filter,
   }
 }
 
+/// Prove 4-byte DECIMAL32 / INT32 carriers from Parquet footer statistics for unpinned Espresso
+/// card scans when compressed materialization is enabled.
+std::vector<cudf::data_type> prove_espresso_parquet_int32_schema(
+  duckdb::LogicalGet& op,
+  duckdb::SiriusContext& state,
+  std::vector<std::string> const& files,
+  duckdb::vector<duckdb::ColumnIndex> const& column_ids,
+  std::optional<duckdb::TableFilterSet> const& residual_gpu_filters)
+{
+  auto const& function = op.function.GetName();
+  if (function != "read_parquet" && function != "parquet_scan") { return {}; }
+
+  std::vector<std::string> output_names(op.types.size());
+  std::vector<sirius::logical_type> output_logical(op.types.size());
+  std::vector<bool> excluded_outputs(op.types.size(), false);
+
+  std::unordered_set<std::size_t> gpu_filtered_ids;
+  if (residual_gpu_filters.has_value()) {
+    for (auto const& entry : *residual_gpu_filters) {
+      gpu_filtered_ids.insert(entry.GetIndex().GetIndex());
+    }
+    for (auto const& multi : residual_gpu_filters->GetMultiColumnFilters()) {
+      auto const& filter =
+        duckdb::ExpressionFilter::GetExpressionFilter(*multi, "Espresso footer narrowing");
+      for (auto const& idx : filter.column_indexes) {
+        gpu_filtered_ids.insert(idx.GetIndex());
+      }
+    }
+  }
+
+  auto const source_names = scan_source_names(op);
+  bool has_int32_candidate = false;
+  for (std::size_t out_idx = 0; out_idx < op.types.size(); ++out_idx) {
+    output_logical[out_idx] = sirius::from_duckdb(op.types[out_idx]);
+    auto const native       = sirius::get_cudf_type(output_logical[out_idx]);
+    if (!native.has_value()) { return {}; }
+
+    auto const ids_pos = scan_ids_position(op, out_idx, column_ids.size());
+    if (!ids_pos.has_value() || !column_ids[*ids_pos].HasPrimaryIndex() ||
+        column_ids[*ids_pos].IsVirtualColumn()) {
+      excluded_outputs[out_idx] = true;
+      continue;
+    }
+    auto const primary_idx = column_ids[*ids_pos].GetPrimaryIndex();
+    if (primary_idx >= source_names.size() || gpu_filtered_ids.contains(*ids_pos)) {
+      excluded_outputs[out_idx] = true;
+      continue;
+    }
+    output_names[out_idx] = source_names[primary_idx];
+    if (native->id() == cudf::type_id::DECIMAL64 || native->id() == cudf::type_id::INT64) {
+      has_int32_candidate = true;
+    }
+  }
+  if (!has_int32_candidate) { return {}; }
+
+  auto& scan_manager = state.get_scan_manager();
+  std::vector<std::shared_ptr<cudf::io::parquet::FileMetaData const>> footers(files.size());
+  constexpr std::size_t MAX_FOOTER_PROBE_THREADS = 16;
+  std::size_t const worker_count =
+    files.size() >= 8 ? std::min(files.size(), MAX_FOOTER_PROBE_THREADS) : 1;
+  if (worker_count <= 1) {
+    for (std::size_t i = 0; i < files.size(); ++i) {
+      footers[i] = scan_manager.parquet_footer(files[i]);
+      if (!footers[i]) { return {}; }
+    }
+  } else {
+    std::atomic<std::size_t> next_file{0};
+    std::atomic<bool> missing_footer{false};
+    // A failed launch must also join the workers already reading the shared footer slots.
+    std::vector<std::jthread> workers;
+    workers.reserve(worker_count);
+    for (std::size_t w = 0; w < worker_count; ++w) {
+      workers.emplace_back([&]() {
+        while (!missing_footer.load(std::memory_order_relaxed)) {
+          std::size_t const idx = next_file.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= files.size()) { break; }
+          try {
+            footers[idx] = scan_manager.parquet_footer(files[idx]);
+          } catch (...) {
+            footers[idx] = nullptr;
+          }
+          if (!footers[idx]) {
+            missing_footer.store(true, std::memory_order_relaxed);
+            break;
+          }
+        }
+      });
+    }
+    for (auto& worker : workers) {
+      worker.join();
+    }
+    if (missing_footer.load(std::memory_order_relaxed)) { return {}; }
+  }
+
+  return sirius::op::scan::prove_parquet_int32_carriers(
+    footers, output_names, output_logical, excluded_outputs);
+}
+
 /// The part of a pushed-down filter that the GPU has to evaluate, or nullopt when that is all of
 /// it. The SmartSSD cards evaluate their part of a Parquet scan's filter themselves, also
 /// conditions that Sirius has no expression for (ILIKE).
@@ -964,6 +1065,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
   std::shared_ptr<sirius::scan_manager::pinned_entry const> pinned_owner;
   sirius::scan_manager::pinned_entry const* pinned = nullptr;
   bool serves_insert_deltas                        = false;
+  std::vector<std::string> resolved_parquet_files;
   if (!marked_decline && sirius_state && op.function.GetName() == "seq_scan") {
     auto* bind = dynamic_cast<duckdb::TableScanBindData*>(op.bind_data.get());
     if (bind != nullptr && bind->table.IsDuckTable()) {
@@ -1005,11 +1107,12 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
     }
   } else if (!marked_decline && sirius_state &&
              (compressed_materialization_on || dictionary_carrier_on)) {
-    auto const files = resolve_parquet_scan_file_paths(
+    resolved_parquet_files = resolve_parquet_scan_file_paths(
       op.function.GetName().GetIdentifierName(), op.bind_data.get(), op.parameters);
-    if (!files.empty()) {
-      pinned_owner = sirius_state->get_scan_manager().find_pinned_entry_for_parquet_files(files);
-      pinned       = pinned_owner.get();
+    if (!resolved_parquet_files.empty()) {
+      pinned_owner = sirius_state->get_scan_manager().find_pinned_entry_for_parquet_files(
+        resolved_parquet_files);
+      pinned = pinned_owner.get();
     }
   }
 
@@ -1026,6 +1129,21 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
     if (!eligible.empty()) {
       physical_types            = source_dictionary_schema(op, column_ids, eligible);
       source_dictionary_sidecar = !physical_types.empty();
+    }
+  }
+  bool parquet_footer_sidecar = false;
+  if (physical_types.empty() && pinned == nullptr && !marked_decline && sirius_state &&
+      compressed_materialization_on && !resolved_parquet_files.empty() &&
+      sirius::flowcsd::espresso_v1222_enabled()) {
+    // No pipeline owns this scan yet. Use the query snapshot, not the standalone operator
+    // default: either JIT backend can compile even a comparison over a new carrier.
+    auto const strategy = duckdb::query_operator_options(context)->expression_strategy;
+    if (strategy == expression_evaluator_strategy::AST_INTERPRET ||
+        strategy == expression_evaluator_strategy::MATERIALIZE) {
+      auto const residual = filters_left_by_the_cards(op, op.table_filters, column_ids);
+      physical_types      = prove_espresso_parquet_int32_schema(
+        op, *sirius_state, resolved_parquet_files, column_ids, residual);
+      parquet_footer_sidecar = !physical_types.empty();
     }
   }
 
@@ -1474,6 +1592,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
     node->sidecar_from_gpu_tier_pin =
       pinned != nullptr && pinned->tier == cucascade::memory::Tier::GPU;
     node->sidecar_from_source_dictionaries = source_dictionary_sidecar;
+    node->sidecar_from_parquet_footer      = parquet_footer_sidecar;
     if (sirius_state) {
       sirius_state->get_event_publisher().publish_compressed_materialization(
         sirius::event::compressed_materialization_activity::scan_sidecar_installed);

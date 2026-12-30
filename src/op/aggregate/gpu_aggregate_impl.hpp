@@ -30,6 +30,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <vector>
 
 namespace sirius {
@@ -126,7 +127,8 @@ class gpu_aggregate_impl {
     const std::vector<bool>& aggregate_is_wide_integer_sum                   = {},
     bool split_wide_integer_sums                                             = false,
     cudf::size_type* num_groups                                              = nullptr,
-    bool enable_low_cardinality_groupby                                      = true);
+    bool enable_low_cardinality_groupby                                      = true,
+    std::span<cudf::data_type const> expected_partial_types                  = {});
 
   /**
    * @brief Perform local grouped aggregate over several grouping sets on the input data batch.

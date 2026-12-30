@@ -215,3 +215,120 @@ TEST_CASE("Espresso row-group ledger: close_flow preserves early-borrowed count 
     CHECK(ledger.row_groups_taken_early() == 0);
   }
 }
+
+TEST_CASE("Espresso row-group ledger: handed-on row groups are all taken and no task gets a pile",
+          "[scan][espresso_v1222]")
+{
+  constexpr std::size_t MAX_HANDED_ON_PER_WAITING_TASK = 2;
+
+  SECTION("100 row groups in 10 splits: every task takes at most its share plus the bound")
+  {
+    constexpr std::size_t SPLITS            = 10;
+    constexpr std::size_t ROW_GROUPS_OF_ONE = 10;
+    constexpr std::size_t ROW_GROUPS_A_TAKE = 2;  // what the cards return at once
+    espresso_row_group_ledger ledger;
+    std::vector<split_share_state> splits(
+      SPLITS, {.is_submitted = true, .row_groups_to_take = ROW_GROUPS_OF_ONE});
+    std::vector<ledger_file_slice> files;
+    std::vector<std::uint32_t> counts;
+    for (std::size_t s = 0; s < SPLITS; ++s) {
+      std::vector<std::uint32_t> row_groups(ROW_GROUPS_OF_ONE);
+      for (std::uint32_t r = 0; r < ROW_GROUPS_OF_ONE; ++r) {
+        row_groups[r] = r;
+      }
+      files.push_back({"d" + std::to_string(s % 8) + "/f" + std::to_string(s) + ".parquet", row_groups});
+      counts.push_back(ROW_GROUPS_OF_ONE);
+    }
+    ledger.record_submitted(files, counts);
+    REQUIRE(ledger.row_groups_left() == SPLITS * ROW_GROUPS_OF_ONE);
+
+    // Each task as espresso_split_reader::take_share runs it: claim, take once, hand on what the
+    // bound allows, then take what is left of its share.
+    std::size_t next_row_group = 0;
+    auto const take_once       = [&](split_share_state& share) {
+      std::size_t const count = std::min(ROW_GROUPS_A_TAKE, share.row_groups_to_take);
+      std::vector<std::size_t> taken(count);
+      for (auto& index : taken) {
+        index = next_row_group++;
+      }
+      ledger.finish(share, taken);
+      return count;
+    };
+    std::size_t most_taken_by_one = 0;
+    for (std::size_t s = 0; s < SPLITS; ++s) {
+      std::size_t const waiting = SPLITS - 1 - s;
+      ledger.claim_deferred(splits[s], waiting);
+      std::size_t taken = take_once(splits[s]);
+      ledger.defer_remaining_share(splits[s], waiting, MAX_HANDED_ON_PER_WAITING_TASK);
+      CHECK(ledger.deferred_row_groups() <= waiting * MAX_HANDED_ON_PER_WAITING_TASK);
+      while (splits[s].row_groups_to_take > 0) {
+        taken += take_once(splits[s]);
+      }
+      most_taken_by_one = std::max(most_taken_by_one, taken);
+    }
+
+    CHECK(next_row_group == SPLITS * ROW_GROUPS_OF_ONE);  // none lost, none twice
+    CHECK(ledger.row_groups_left() == 0);
+    CHECK(ledger.deferred_row_groups() == 0);
+    CHECK(ledger.row_groups_taken_early() == 0);
+    // Without the bound the last task took 82 of the 100.
+    CHECK(most_taken_by_one <= ROW_GROUPS_OF_ONE + MAX_HANDED_ON_PER_WAITING_TASK);
+  }
+
+  SECTION("a task that handed row groups on and runs again reads only its own ones again")
+  {
+    espresso_row_group_ledger ledger;
+    std::vector<split_share_state> splits(3, {.is_submitted = true, .row_groups_to_take = 4});
+    ledger.record_submitted(
+      {{"d0/a.parquet", {0, 1, 2, 3}}, {"d1/b.parquet", {0, 1, 2, 3}}, {"d2/c.parquet", {0, 1, 2, 3}}},
+      {4, 4, 4});
+
+    // Task 0 takes 2 row groups and hands its other 2 on to tasks 1 and 2.
+    ledger.claim_deferred(splits[0], 2);
+    ledger.finish(splits[0], {0, 1});
+    ledger.defer_remaining_share(splits[0], 2, MAX_HANDED_ON_PER_WAITING_TASK);
+    CHECK(splits[0].row_groups_to_take == 0);
+    CHECK(splits[0].taken.size() == 2);
+    CHECK(ledger.deferred_row_groups() == 2);
+
+    ledger.claim_deferred(splits[1], 1);
+    CHECK(splits[1].row_groups_to_take == 5);
+    ledger.finish(splits[1], {2, 3, 4, 5, 6});
+
+    ledger.claim_deferred(splits[2], 0);
+    CHECK(splits[2].row_groups_to_take == 5);
+    ledger.finish(splits[2], {7, 8, 9, 10, 11});
+    CHECK(ledger.row_groups_left() == 0);
+    ledger.close_flow();
+
+    // Task 0 fails after the scan and runs again: only its 2 row groups are read once more.
+    ledger.record_submitted(splits[0].taken, {1, 1});
+    ledger.reclaim_failed_attempt(splits[0], {1, 1});
+    CHECK(splits[0].row_groups_to_take == 2);
+    ledger.claim_deferred(splits[0], 0);
+    ledger.finish(splits[0], {0, 1});
+    CHECK(ledger.row_groups_left() == 0);
+    CHECK(ledger.deferred_row_groups() == 0);
+    CHECK(ledger.row_groups_taken_early() == 0);
+  }
+
+  SECTION("the last task claims what was handed on, however it entered")
+  {
+    espresso_row_group_ledger ledger;
+    split_share_state first{.is_submitted = true, .row_groups_to_take = 4};
+    split_share_state last{.is_submitted = true, .row_groups_to_take = 4};
+    ledger.record_submitted({{"d0/a.parquet", {0, 1, 2, 3}}, {"d1/b.parquet", {0, 1, 2, 3}}}, {4, 4});
+
+    ledger.claim_deferred(first, 1);
+    ledger.finish(first, {0, 1});
+    ledger.defer_remaining_share(first, 1, MAX_HANDED_ON_PER_WAITING_TASK);
+    CHECK(ledger.deferred_row_groups() == 2);
+
+    // The reader claims for every task, also for one that does not submit all splits itself.
+    ledger.claim_deferred(last, 0);
+    CHECK(last.row_groups_to_take == 6);
+    ledger.finish(last, {2, 3, 4, 5, 6, 7});
+    CHECK(ledger.row_groups_left() == 0);
+    CHECK(ledger.deferred_row_groups() == 0);
+  }
+}

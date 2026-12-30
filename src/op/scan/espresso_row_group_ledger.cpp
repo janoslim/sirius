@@ -52,6 +52,37 @@ void espresso_row_group_ledger::deduct_early_taken(split_share_state& share) noe
   _row_groups_taken_early -= deducted;
 }
 
+void espresso_row_group_ledger::claim_deferred(split_share_state& share,
+                                               std::size_t unentered_splits) noexcept
+{
+  deduct_early_taken(share);
+  if (_deferred_row_groups == 0) { return; }
+  if (unentered_splits == 0) {
+    share.row_groups_to_take += _deferred_row_groups;
+    _deferred_row_groups = 0;
+    return;
+  }
+  std::size_t const fair_share =
+    (_deferred_row_groups + unentered_splits) / (unentered_splits + 1);
+  share.row_groups_to_take += fair_share;
+  _deferred_row_groups -= fair_share;
+}
+
+void espresso_row_group_ledger::defer_remaining_share(
+  split_share_state& share,
+  std::size_t unentered_splits,
+  std::size_t max_deferred_per_waiting_split) noexcept
+{
+  deduct_early_taken(share);
+  // claim_deferred() takes an equal part per waiting task, so this bound still holds after every
+  // claim, and the last task finds at most max_deferred_per_waiting_split.
+  std::size_t const most = unentered_splits * max_deferred_per_waiting_split;
+  std::size_t const room = most > _deferred_row_groups ? most - _deferred_row_groups : 0;
+  std::size_t const moved = std::min(share.row_groups_to_take, room);
+  share.row_groups_to_take -= moved;
+  _deferred_row_groups += moved;
+}
+
 void espresso_row_group_ledger::finish(split_share_state& share,
                                        std::vector<std::size_t> const& finished_indices)
 {
@@ -76,7 +107,10 @@ void espresso_row_group_ledger::finish(split_share_state& share,
 
   std::size_t const from_own_share = std::min(finished_indices.size(), share.row_groups_to_take);
   share.row_groups_to_take -= from_own_share;
-  _row_groups_taken_early += finished_indices.size() - from_own_share;
+  std::size_t const beyond_own  = finished_indices.size() - from_own_share;
+  std::size_t const from_defer  = std::min(beyond_own, _deferred_row_groups);
+  _deferred_row_groups -= from_defer;
+  _row_groups_taken_early += (beyond_own - from_defer);
   _row_groups_left -= finished_indices.size();
 }
 
@@ -116,6 +150,7 @@ void espresso_row_group_ledger::reset() noexcept
 {
   close_flow();
   _row_groups_taken_early = 0;
+  _deferred_row_groups    = 0;
 }
 
 }  // namespace sirius::op::scan

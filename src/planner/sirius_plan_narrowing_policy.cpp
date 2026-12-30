@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "cudf/cudf_utils.hpp"
 #include "duckdb/common/assert.hpp"
 #include "expression/ast/constant_range.hpp"
 #include "expression/ast/node.hpp"
@@ -37,11 +38,11 @@
 #include <variant>
 #include <vector>
 
-// The tier narrowing policy: the analysis-only first pass of `apply_compressed_schema_passes`. It
+// The tier narrowing policy: the first pass of `apply_compressed_schema_passes`. It
 // walks the pre-propagation tree with the same traversal skeleton and per-operator column maps as
 // `propagate_compressed_schema`, tracing each candidate narrow scan column (a non-native sidecar
-// entry of a scan marked `sidecar_from_gpu_tier_pin`, or any dictionary carrier) upward and
-// accumulating four use flags per
+// entry of a scan marked `sidecar_from_gpu_tier_pin` or `sidecar_from_parquet_footer`, or any
+// dictionary carrier) upward and accumulating four use flags per
 // column: transport (survives into a hash-join payload output or an eligible grouped-aggregate key
 // output), narrow_comparison (engages a narrow-domain comparison or BETWEEN), evaluator_restore
 // (any other reference occurrence inside an expression), and boundary_restore (dies where
@@ -49,6 +50,12 @@
 // ineligible or unmodeled operators, the plan root). The verdict
 // per column is `keep iff transport or (not boundary_restore and (narrow_comparison or not
 // evaluator_restore))`.
+//
+// A carrier proven from Parquet footers is judged more strictly: `keep iff not boundary_restore and
+// not evaluator_restore`. Transport does not save it, because a later expression over it would
+// need an 8-byte temporary copy, and avoiding that copy would need a kernel compiled while the
+// query runs. So such a column stays narrow only where it is passed on, compared at the narrow
+// width, or read directly by a grouped SUM, MIN or MAX.
 //
 // narrow_comparison covers both comparison shapes the evaluator computes at the narrow width:
 // against constants, and between two references sharing a carrier. The reference pair is the
@@ -73,6 +80,7 @@ struct narrow_candidate {
   sirius::op::sirius_physical_table_scan* scan;
   std::size_t column_index;  ///< Position in the scan output (and its sidecar).
   cudf::data_type carrier;   ///< The planned narrow carrier from the scan sidecar.
+  bool from_parquet_footer = false;  ///< Judged by the stricter rule of the file comment.
   bool transport         = false;
   bool boundary_restore  = false;
   bool evaluator_restore = false;
@@ -315,7 +323,7 @@ carried_columns analyze_subtree(sirius::op::sirius_physical_operator& op, policy
       if (!op.has_physical_overrides()) { return map; }
       // A host-tier pin keeps its narrow numeric columns, which shrink the upload, but its
       // dictionary carriers upload the same compressed bytes either way and are judged.
-      bool const judge_narrow = scan.sidecar_from_gpu_tier_pin;
+      bool const judge_narrow = scan.sidecar_from_gpu_tier_pin || scan.sidecar_from_parquet_footer;
       auto const native       = native_physical_schema(op);
       auto const& physical    = op.get_physical_types();
       D_ASSERT(native.size() == physical.size());
@@ -324,7 +332,8 @@ carried_columns analyze_subtree(sirius::op::sirius_physical_operator& op, policy
         if (physical[column_idx] == native[column_idx]) { continue; }
         if (!judge_narrow && physical[column_idx].id() != cudf::type_id::DICTIONARY32) { continue; }
         map[column_idx] = state.candidates.size();
-        state.candidates.push_back({&scan, column_idx, physical[column_idx]});
+        state.candidates.push_back(
+          {&scan, column_idx, physical[column_idx], scan.sidecar_from_parquet_footer});
       }
       return map;
     }
@@ -458,7 +467,7 @@ carried_columns analyze_subtree(sirius::op::sirius_physical_operator& op, policy
       // The exact eligibility ladder of the propagation case; any failing precondition falls
       // through to the native boundary below.
       if (op.children.size() != 1) { break; }
-      auto const& aggregate = op.Cast<sirius::op::sirius_physical_grouped_aggregate>();
+      auto& aggregate = op.Cast<sirius::op::sirius_physical_grouped_aggregate>();
       if (aggregate.has_grouping_sets()) { break; }
       if (!sirius::op::all_slots_plain(aggregate.aggregate_slots) ||
           op.types.size() != aggregate.group_idx.size() + aggregate.aggregate_slots.size()) {
@@ -486,6 +495,15 @@ carried_columns analyze_subtree(sirius::op::sirius_physical_operator& op, policy
           inputs[child_idx]                                     = std::nullopt;
         }
       };
+      // The child schema alone cannot distinguish an Espresso payload from a pinned decimal.
+      // Record the native partial only for slots whose input we traced to a footer proof.
+      auto reads_footer_decimal = [&](cudf::aggregation::Kind kind, std::size_t child_idx) {
+        if (child_idx >= inputs.size() || !inputs[child_idx]) { return false; }
+        auto const& candidate = state.candidates[*inputs[child_idx]];
+        return candidate.from_parquet_footer && candidate.carrier.id() == cudf::type_id::DECIMAL32 &&
+               (kind == cudf::aggregation::Kind::SUM || kind == cudf::aggregation::Kind::MIN ||
+                kind == cudf::aggregation::Kind::MAX);
+      };
       for (std::size_t i = 0; i < aggregate.cudf_aggregates.size(); ++i) {
         if (aggregate.cudf_aggregates[i] == cudf::aggregation::Kind::COUNT_ALL ||
             aggregate.cudf_aggregates[i] == cudf::aggregation::Kind::COUNT_VALID) {
@@ -499,7 +517,17 @@ carried_columns analyze_subtree(sirius::op::sirius_physical_operator& op, policy
           continue;
         }
         if (i < aggregate.cudf_aggregate_idx.size() && aggregate.cudf_aggregate_idx[i] >= 0) {
-          mark_aggregate_input(static_cast<std::size_t>(aggregate.cudf_aggregate_idx[i]));
+          auto const child_idx = static_cast<std::size_t>(aggregate.cudf_aggregate_idx[i]);
+          if (!reads_footer_decimal(aggregate.cudf_aggregates[i], child_idx)) {
+            mark_aggregate_input(child_idx);
+            continue;
+          }
+          if (aggregate.footer_partial_types.empty()) {
+            aggregate.footer_partial_types.resize(aggregate.cudf_aggregates.size(),
+                                                  cudf::data_type{cudf::type_id::EMPTY});
+          }
+          aggregate.footer_partial_types[i] =
+            sirius::require_cudf_type(aggregate.local_types[aggregate.group_idx.size() + i]);
         }
       }
 
@@ -559,8 +587,10 @@ std::size_t apply_tier_narrowing_policy(sirius::op::sirius_physical_operator& pl
     for (std::size_t i = begin; i < end; ++i) {
       auto const& candidate = state.candidates[i];
       bool const keep =
-        candidate.transport || (!candidate.boundary_restore &&
-                                (candidate.narrow_comparison || !candidate.evaluator_restore));
+        candidate.from_parquet_footer
+          ? !candidate.boundary_restore && !candidate.evaluator_restore
+          : candidate.transport || (!candidate.boundary_restore && (candidate.narrow_comparison ||
+                                                                    !candidate.evaluator_restore));
       if (keep) { continue; }
       physical[candidate.column_index] = native[candidate.column_index];
       ++retracted;
