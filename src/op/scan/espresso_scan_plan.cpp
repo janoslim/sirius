@@ -66,6 +66,49 @@ std::unordered_set<std::size_t> filtered_columns(duckdb::TableFilterSet const& f
   return columns;
 }
 
+/// True for fixed-width column types that the SmartSSD cards can decode as a row-count carrier.
+bool card_supports_fixed_width_carrier(sirius::logical_type const& type)
+{
+  switch (type.id()) {
+    case sirius::type_id::TINYINT:
+    case sirius::type_id::SMALLINT:
+    case sirius::type_id::INTEGER:
+    case sirius::type_id::BIGINT:
+    case sirius::type_id::UTINYINT:
+    case sirius::type_id::USMALLINT:
+    case sirius::type_id::DATE:
+    case sirius::type_id::TIMESTAMP: return true;
+    case sirius::type_id::DECIMAL:
+      return type.decimal_precision() <= sirius::logical_type::decimal_max_precision_int64;
+    default: return false;
+  }
+}
+
+/// Narrowest card-supported fixed-width column position in `table.column_ids`, or fallback to the
+/// first projected column when the schema has only variable-length or unsupported types.
+std::optional<duckdb::idx_t> choose_row_count_carrier_column(
+  parquet_ingestible_table_info const& table)
+{
+  std::optional<duckdb::idx_t> best_column;
+  std::size_t best_width = 0;
+  for (std::size_t c = 0; c < table.column_ids.size(); ++c) {
+    if (table.column_ids[c].IsVirtualColumn()) { continue; }
+    auto const primary_idx = table.column_ids[c].GetPrimaryIndex();
+    if (primary_idx >= table.returned_types.size()) { continue; }
+    auto const& type = table.returned_types[primary_idx];
+    if (!card_supports_fixed_width_carrier(type) || !type.is_fixed_width()) { continue; }
+    auto const width = type.fixed_width_byte_size();
+    if (width > 0 && (!best_column || width < best_width)) {
+      best_column = static_cast<duckdb::idx_t>(c);
+      best_width  = width;
+    }
+  }
+  if (best_column) { return best_column; }
+  if (!table.projection_ids.empty()) { return table.projection_ids.front(); }
+  if (!table.column_ids.empty()) { return duckdb::idx_t{0}; }
+  return std::nullopt;
+}
+
 /// The scan's columns without the filter-only ones that no condition in @p kept reads.
 scan_plan needed_columns(parquet_ingestible_table_info const& table,
                          duckdb::TableFilterSet const& kept)
@@ -79,9 +122,12 @@ scan_plan needed_columns(parquet_ingestible_table_info const& table,
                table.projection_ids.end(),
                std::back_inserter(needed),
                [&](duckdb::idx_t column) { return still_filtered.contains(column); });
-  // A scan without output still has to tell its number of rows, which takes one column.
-  if (needed.empty() && !table.projection_ids.empty()) {
-    needed.push_back(table.projection_ids.front());
+  // A scan without output (e.g. COUNT(*)) still needs one carrier column for its row count; prefer
+  // the narrowest card-supported fixed-width numeric column over a wide filtered VARCHAR column.
+  if (needed.empty()) {
+    if (auto const carrier = choose_row_count_carrier_column(table)) {
+      needed.push_back(*carrier);
+    }
   }
   return build_scan_plan(table.column_ids,
                          needed,

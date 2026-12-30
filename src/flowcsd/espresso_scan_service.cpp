@@ -97,7 +97,8 @@ std::optional<card::NamedKeyFirstRead> to_key_first_read(
                                                      ::cuda::stream_ref stream,
                                                      rmm::device_async_resource_ref mr) {
       return rows_to_keep(keys, stream, mr);
-    }};
+    },
+    .extra_first_columns = read->extra_first_columns};
 }
 
 card::ScanDispatchRequest to_dispatch_request(espresso_v1222_scan_request const& request,
@@ -154,6 +155,8 @@ class card_scan_flow final : public espresso_v1222_scan_flow {
 
   std::vector<std::uint32_t> submit(std::vector<espresso_v1222_file_slice> const& files) override
   {
+    // Named for the GPU profiler: attributes footer parsing and request planning to scan time.
+    nvtx_scoped_range nvtx_range{"EspressoScanService::submit"};
     if (_flow) {
       _flow->submit(to_file_slices(files));
     } else {
@@ -250,6 +253,11 @@ EspressoScanService::EspressoScanService(EspressoSettings const& settings)
     _stage_log(open_stage_log(settings.stage_log_path)),
     _streams(STREAMS_OF_SCANS)
 {
+  _registered_scan_streams.reserve(STREAMS_OF_SCANS);
+  for (std::size_t i = 0; i < STREAMS_OF_SCANS; ++i) {
+    _registered_scan_streams.push_back(
+      std::make_unique<sirius::memory::running_task_stream>(_streams.get_stream(i)));
+  }
   register_espresso_v1222_scan_opener(
     [this](espresso_v1222_scan_request const& request, rmm::device_async_resource_ref mr) {
       return std::make_unique<card_scan_flow>(

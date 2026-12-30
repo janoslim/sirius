@@ -207,3 +207,45 @@ TEST_CASE("The recovery of a full GPU pool waits for the other running tasks",
   });
   CHECK(done_before_the_retry);
 }
+
+TEST_CASE("Pending async frees on a scan stream are trimmed before OOM retry",
+          "[memory][espresso_v1222]")
+{
+  sirius::util::env_guard const cards_on{"ESPRESSO_V1222_RUNTIME", "1"};
+  cuda_stream const requester;
+  cuda_stream const scan_stream;
+  running_task_stream const registered_scan_stream{::cuda::stream_ref{scan_stream.handle}};
+
+  // Create a pool whose memory is still in flight on scan_stream (cudaFreeAsync queued behind a
+  // delayed host callback) when OOM recovery starts.
+  cudaMemPool_t pool{};
+  cudaMemPoolProps properties{};
+  properties.allocType = cudaMemAllocationTypePinned;
+  properties.location  = {cudaMemLocationTypeDevice, 0};
+  REQUIRE(cudaMemPoolCreate(&pool, &properties) == cudaSuccess);
+  std::uint64_t keep = UNUSED_POOL_BYTES;
+  REQUIRE(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &keep) == cudaSuccess);
+
+  void* pending_block = nullptr;
+  REQUIRE(cudaMallocFromPoolAsync(&pending_block, UNUSED_POOL_BYTES, pool, scan_stream.handle) ==
+          cudaSuccess);
+  REQUIRE(cudaStreamSynchronize(scan_stream.handle) == cudaSuccess);
+  REQUIRE(cudaLaunchHostFunc(
+            scan_stream.handle,
+            [](void*) { std::this_thread::sleep_for(std::chrono::milliseconds{150}); },
+            nullptr) == cudaSuccess);
+  REQUIRE(cudaFreeAsync(pending_block, scan_stream.handle) == cudaSuccess);
+
+  std::uint64_t reserved_at_retry = UNUSED_POOL_BYTES;
+  int dummy_allocation            = 0;
+  auto* const result              = recover(requester.handle, pool, [&]() -> void* {
+    cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved_at_retry);
+    return &dummy_allocation;
+  });
+
+  cudaMemPoolDestroy(pool);
+  CHECK(result == &dummy_allocation);
+  // Because wait_for_frees() ran before cudaMemPoolTrimTo(pool, 0), the delayed free was reclaimed
+  // and trimmed to 0 bytes before retry_function executed.
+  CHECK(reserved_at_retry == 0);
+}

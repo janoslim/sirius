@@ -27,6 +27,7 @@
 #include "expression_evaluator/query_policy.hpp"
 #include "flowcsd/espresso_scan_request.hpp"
 #include "op/scan/espresso_gpu_join_filters.hpp"
+#include "op/scan/espresso_row_group_ledger.hpp"
 #include "op/scan/espresso_scan_plan.hpp"
 #include "op/scan/owning_table_view.hpp"
 #include "op/scan/parquet_scan_types.hpp"
@@ -54,11 +55,7 @@ namespace sirius::op::scan {
 /// What the task of one split still gets from the cards. Only espresso_split_reader changes it.
 struct espresso_split_share {
   std::vector<row_group_slice> slices;  ///< Of the split itself
-  bool is_submitted              = false;
-  std::size_t row_groups_to_take = 0;  ///< That are still due. Known once the split is submitted
-  /// Taken by an attempt of the task, one entry per row group. If the task comes back, that attempt
-  /// has failed and they have to be read again.
-  std::vector<flowcsd::espresso_v1222_file_slice> taken;
+  split_share_state state{};            ///< Ledger accounting (submitted flag, remaining due, taken)
 };
 
 /// The splits of a scan that the cards do not have yet. The scan manager adds them from its own
@@ -66,9 +63,12 @@ struct espresso_split_share {
 class espresso_waiting_splits {
  public:
   [[nodiscard]] std::shared_ptr<espresso_split_share> add(std::vector<row_group_slice> slices);
-  /// Forgets those that have been submitted since the last call. Only for the task that has the
-  /// turn, because no other changes a share.
-  [[nodiscard]] std::vector<std::shared_ptr<espresso_split_share>> all();
+  /// True while at least one added split has not yet been submitted to the cards.
+  [[nodiscard]] bool has_unsubmitted();
+  /// Next unsubmitted splits covering up to @p max_files files, always including @p required_first
+  /// at the front if it is not yet submitted. Only called under `_turn_mutex`.
+  [[nodiscard]] std::vector<std::shared_ptr<espresso_split_share>> next_batch(
+    std::shared_ptr<espresso_split_share> const& required_first, std::size_t max_files);
 
  private:
   std::mutex _mutex;
@@ -106,29 +106,30 @@ class espresso_split_reader {
     expression_query_policy policy);
 
  private:
-  /// What a task holds while it alone talks to the cards.
-  struct turn;
+  /// Context of the task that currently holds `_turn_mutex`.
+  struct task_turn;
 
-  [[nodiscard]] std::vector<std::unique_ptr<cudf::table>> take_rows(turn const& now);
+  [[nodiscard]] std::vector<std::unique_ptr<cudf::table>> take_rows(task_turn const& now);
   [[nodiscard]] std::vector<std::unique_ptr<cudf::table>> take_alone(
-    turn const& now, std::vector<gpu_join_filter> const& candidates);
-  [[nodiscard]] std::vector<std::unique_ptr<cudf::table>> take_share(turn const& now,
+    task_turn const& now, std::vector<gpu_join_filter> const& candidates);
+  [[nodiscard]] std::vector<std::unique_ptr<cudf::table>> take_share(task_turn const& now,
                                                                      bool submits_all);
 
-  void submit(turn const& now, std::vector<std::shared_ptr<espresso_split_share>> const& splits);
-  void submit_again(turn const& now);
+  void submit(task_turn const& now,
+              std::vector<std::shared_ptr<espresso_split_share>> const& splits);
+  void submit_again(task_turn const& now);
   [[nodiscard]] std::vector<std::uint32_t> give_to_cards(
-    turn const& now, std::vector<flowcsd::espresso_v1222_file_slice> const& files);
-  void finish(espresso_split_share& share, std::vector<std::size_t> const& row_groups);
+    task_turn const& now, std::vector<ledger_file_slice> const& files);
   void end_flow();
 
-  [[nodiscard]] flowcsd::espresso_v1222_scan_request make_request(turn const& now);
+  [[nodiscard]] flowcsd::espresso_v1222_scan_request make_request(task_turn const& now);
   [[nodiscard]] std::optional<flowcsd::espresso_v1222_probe_filter> find_card_filter() const;
   [[nodiscard]] std::vector<gpu_join_filter> filters_to_read_first(
     std::optional<flowcsd::espresso_v1222_probe_filter> const& card_filter, int device_id) const;
   /// Null: read all columns at once.
   [[nodiscard]] std::optional<flowcsd::espresso_v1222_key_first_read> choose_key_to_read_first(
     row_group_slice const& first_slice,
+    std::optional<flowcsd::espresso_v1222_probe_filter> const& card_filter,
     std::vector<gpu_join_filter> const& candidates,
     join_filter_counts const& counted,
     int device_id) const;
@@ -140,23 +141,10 @@ class espresso_split_reader {
   std::shared_ptr<espresso_waiting_splits> _waiting;
   join_filter_counter _counter;
 
-  struct submitted_file {
-    std::string path;
-    std::uint32_t row_groups_left = 0;  ///< That the cards read and have not finished
-  };
-  struct submitted_row_group {
-    std::size_t file        = 0;  ///< Position in _submitted_files
-    std::uint32_t row_group = 0;
-    bool is_finished        = false;
-  };
-  // One task at a time talks to the cards. This guards everything below.
-  std::mutex _turn;
+  // One task at a time talks to the cards. `_turn_mutex` guards everything below.
+  std::mutex _turn_mutex;
   std::unique_ptr<flowcsd::espresso_v1222_scan_flow> _flow;  ///< Null: the cards have nothing
-  std::vector<submitted_file> _submitted_files;              ///< To _flow
-  std::vector<submitted_row_group> _submitted_row_groups;    ///< To _flow, by their number there
-  std::size_t _row_groups_left = 0;                          ///< Of all submitted files
-  /// By tasks beyond their share. Together with _row_groups_left it is what is due from all tasks.
-  std::size_t _row_groups_taken_early = 0;
+  espresso_row_group_ledger _ledger;
   std::unique_ptr<cudf::table> _no_rows;  ///< The columns that the cards return, without a row
   // Splits that were read alone, because a join filter of the scan was still to come.
   std::size_t _splits_read_alone = 0;

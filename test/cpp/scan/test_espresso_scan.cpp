@@ -190,6 +190,14 @@ TEST_CASE("Espresso scan: a scan without output keeps one column for its number 
   auto const plan = scan::make_espresso_scan_plan(*info, accept_all);
   CHECK(plan.columns.data_column_names() == strings{"ship_day"});
   CHECK(plan.columns.output_layout.empty());
+
+  // When a COUNT(*) scan filters only a VARCHAR column (`note`), it must pick a fixed-width numeric
+  // carrier column (`key`) from the schema rather than transferring the wide VARCHAR column.
+  auto text_filtered_count = scan_of({NOTE}, 0);
+  text_filtered_count->table_filters->PushFilter(duckdb::ProjectionIndex(NOTE), ilike_filter("A"));
+  auto const carrier_plan = scan::make_espresso_scan_plan(*text_filtered_count, accept_all);
+  CHECK(carrier_plan.columns.data_column_names() == strings{"key"});
+  CHECK(carrier_plan.columns.output_layout.empty());
 }
 
 TEST_CASE("Espresso join filters: a scan gets only the filter published for its own column",
@@ -449,6 +457,7 @@ TEST_CASE_METHOD(
   auto const first_key = static_cast<std::int64_t>(cards.scans[0].rows.in_row_groups);
   REQUIRE(cards.scans[1].request.key_first);
   CHECK(cards.scans[1].request.key_first->key_columns == strings{"key"});
+  REQUIRE(cards.scans[1].request.key_first->extra_first_columns.has_value());
   CHECK(cards.scans[1].request.projected_columns == strings{"other_day", "key", "ship_day"});
   CHECK(cards.scans[1].rows.passed_cards > 100'000);  // ship_day < 90
   // The build side has every key that is a multiple of 10'000.
@@ -609,4 +618,48 @@ TEST_CASE_METHOD(card_scan_fixture,
   REQUIRE(cards.scans.size() == 1);
   CHECK(cards.scans[0].request.projected_columns == strings{"key"});
   CHECK(result.output->num_rows() == 500);
+}
+
+TEST_CASE_METHOD(card_scan_fixture,
+                 "Espresso scan: many files are submitted progressively instead of stalling the first task",
+                 "[scan][espresso_v1222]")
+{
+  constexpr int MANY_FILES = 96;
+  constexpr int ROWS_PER_SMALL_FILE = 1'000;
+  write_table(ROWS_PER_SMALL_FILE, MANY_FILES);
+  auto info                    = scan_of({KEY}, 1);
+  info->approximate_batch_size = 2 * ROWS_PER_SMALL_FILE * sizeof(std::int64_t);
+
+  std::size_t submitted_after_first_split = 0;
+  auto const results = run_splits(std::move(info), 1, [&](std::size_t split) {
+    if (split == 1 && !cards.scans.empty()) {
+      submitted_after_first_split = cards.scans[0].files.size();
+    }
+  });
+
+  REQUIRE(cards.scans.size() == 1);
+  // First task submitted only the initial bounded batch (< MANY_FILES) before returning its batch.
+  CHECK(submitted_after_first_split > 0);
+  CHECK(submitted_after_first_split < MANY_FILES);
+  // By the end of the scan, all 96 files were submitted and every row arrived once.
+  CHECK(cards.scans[0].files.size() == MANY_FILES);
+  CHECK(are_all_keys_once(sorted_keys(results), MANY_FILES * ROWS_PER_SMALL_FILE));
+}
+
+TEST_CASE_METHOD(card_scan_fixture,
+                 "Espresso scan: coalesced batch size is capped at 64 MiB for early downstream start",
+                 "[scan][espresso_v1222]")
+{
+  // 24 files * 4 columns * 122,880 rows * 8 B ≈ 94 MB total (> 64 MiB cap, < 386 MB split target).
+  write_table(ROWS_PER_ROW_GROUP, FILES);
+  auto info                    = scan_of({KEY, SHIP_DAY, OTHER_DAY}, 3);
+  info->approximate_batch_size = std::size_t{386} << 20;
+
+  auto const results = run_splits(std::move(info));
+  auto const non_empty = std::ranges::count_if(
+    results, [](outcome const& one) { return one.output->num_rows() > 0; });
+  // With a 386 MB cap one task would hoard all 24 row groups (~71 MiB of 3 BIGINT columns) into a
+  // single batch; with the 64 MiB cap it emits an early batch and leaves the rest for the next task.
+  CHECK(non_empty >= 2);
+  CHECK(are_all_keys_once(sorted_keys(results), ROWS_OF_ALL_FILES));
 }

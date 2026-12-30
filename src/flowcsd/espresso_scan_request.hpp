@@ -47,11 +47,14 @@ struct espresso_v1222_row_filter {
  */
 struct espresso_v1222_key_first_read {
   std::vector<std::string> key_columns;  // some of the projected columns, but not all
-  // Called once per row group with its rows that passed the cards' conditions. Returns one BOOL8
-  // value per row, never NULL.
+  // Called once per arrived key batch with the rows that passed the cards' conditions. Returns one
+  // BOOL8 value per row, never NULL.
   std::function<std::unique_ptr<cudf::column>(
     cudf::table_view const& keys, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr)>
     rows_to_keep;
+  // Non-key output columns chosen by the physical bottleneck planner to accompany `key_columns` in
+  // step 1. Empty vector means accompany none; nullopt uses the runtime standalone default.
+  std::optional<std::vector<std::string>> extra_first_columns{};
 };
 
 /** What a scan wants from each of its row groups. */

@@ -14,11 +14,13 @@
 #include "flowcsd/espresso_open_scans.hpp"
 #include "flowcsd/espresso_scan_request.hpp"
 #include "flowcsd/espresso_settings.hpp"
+#include "memory/defragmenter_oom_policy.hpp"
 
 #include <rmm/cuda_stream_pool.hpp>
 
 #include <functional>
 #include <memory>
+#include <vector>
 
 namespace espresso::v1222 {
 class LiveSmartSsdSession;
@@ -53,6 +55,9 @@ class EspressoScanService {
   /// new one could wait for the GPU kernel that serves the cards, and that one runs until the last
   /// scan ends.
   rmm::cuda_stream_pool _streams;
+  /// Registers `_streams` (never the card resident-kernel streams) with OOM recovery so async frees
+  /// of SurvivingRows and JobPlan buffers on scan streams are reclaimed before pool trimming.
+  std::vector<std::unique_ptr<sirius::memory::running_task_stream>> _registered_scan_streams{};
 };
 
 }  // namespace sirius::flowcsd
