@@ -733,9 +733,10 @@ TEST_CASE("compute_pipeline_priorities ranks source-first and downstream-first",
     pipelines, tctx->context(), query_id, {quent::now_v7(), tctx->worker_id().raw(), query_id});
 
   // Ranks within the query, in the order build, probe, join, other, merge, result.
-  auto const ranks = [&](bool downstream_first) {
+  using sirius::creator::priority_order;
+  auto const ranks = [&](bool downstream_first, priority_order order = priority_order::source) {
     task_creator creator(fixture.lifecycle,
-                         task_creator_config{.downstream_first = downstream_first},
+                         task_creator_config{.priority = order, .downstream_first = downstream_first},
                          *fixture.memory_manager);
     auto const priorities = creator.compute_pipeline_priorities(query);
     std::vector<queue_priority> out;
@@ -746,6 +747,8 @@ TEST_CASE("compute_pipeline_priorities ranks source-first and downstream-first",
   };
   // Source-first: a shared endpoint (merge) runs as soon as its first branch wants it.
   CHECK(ranks(false) == std::vector<queue_priority>{0, 1, 2, 5, 3, 4});
+  // A ready join gets a turn before more probe scans, while the build retains precedence.
+  CHECK(ranks(false, priority_order::sink) == std::vector<queue_priority>{0, 4, 3, 5, 2, 1});
   // Downstream-first: merge ranks ahead of both branches that feed it, and the probe-side scan
   // ranks ahead of the build-side scan.
   CHECK(ranks(true) == std::vector<queue_priority>{5, 4, 3, 2, 1, 0});
