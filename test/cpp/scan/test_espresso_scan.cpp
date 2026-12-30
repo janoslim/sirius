@@ -448,10 +448,7 @@ std::unique_ptr<scan::parquet_ingestible_table_info> wide_scan_behind_join_filte
   info->projected_output_count = 8;
   info->table_filters          = duckdb::make_uniq<duckdb::TableFilterSet>();
   info->sirius_dynamic_filters = join_filters;
-  info->table_filters->PushFilter(
-    duckdb::ProjectionIndex(2),
-    sirius::test::constant_filter(duckdb::ExpressionType::COMPARE_LESSTHAN,
-                                  duckdb::Value::BIGINT(90)));
+  add_day_filter(*info, 90);
   return info;
 }
 
