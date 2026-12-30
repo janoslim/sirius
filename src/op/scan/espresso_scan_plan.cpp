@@ -84,26 +84,47 @@ bool card_supports_fixed_width_carrier(sirius::logical_type const& type)
   }
 }
 
-/// Narrowest card-supported fixed-width column position in `table.column_ids`, or fallback to the
-/// first projected column when the schema has only variable-length or unsupported types.
-std::optional<duckdb::idx_t> choose_row_count_carrier_column(
-  parquet_ingestible_table_info const& table)
+/// Narrowest card-supported fixed-width column among @p candidates (`column_ids` indices).
+std::optional<duckdb::idx_t> narrowest_fixed_width_carrier(
+  parquet_ingestible_table_info const& table,
+  std::vector<duckdb::idx_t> const& candidates)
 {
   std::optional<duckdb::idx_t> best_column;
   std::size_t best_width = 0;
-  for (std::size_t c = 0; c < table.column_ids.size(); ++c) {
-    if (table.column_ids[c].IsVirtualColumn()) { continue; }
+  for (duckdb::idx_t const c : candidates) {
+    if (c >= table.column_ids.size() || table.column_ids[c].IsVirtualColumn()) { continue; }
     auto const primary_idx = table.column_ids[c].GetPrimaryIndex();
     if (primary_idx >= table.returned_types.size()) { continue; }
     auto const& type = table.returned_types[primary_idx];
     if (!card_supports_fixed_width_carrier(type) || !type.is_fixed_width()) { continue; }
     auto const width = type.fixed_width_byte_size();
     if (width > 0 && (!best_column || width < best_width)) {
-      best_column = static_cast<duckdb::idx_t>(c);
+      best_column = c;
       best_width  = width;
     }
   }
-  if (best_column) { return best_column; }
+  return best_column;
+}
+
+/// Prefer a fixed-width numeric column that the card already reads for a filter (`projection_ids`),
+/// avoiding an extra SSD column read; if all filtered columns are strings, pick the narrowest
+/// fixed-width numeric column in `column_ids`, falling back to `projection_ids.front()`.
+std::optional<duckdb::idx_t> choose_row_count_carrier_column(
+  parquet_ingestible_table_info const& table)
+{
+  std::vector<duckdb::idx_t> const projected(table.projection_ids.begin(),
+                                             table.projection_ids.end());
+  if (auto const already_filtered = narrowest_fixed_width_carrier(table, projected)) {
+    return already_filtered;
+  }
+
+  std::vector<duckdb::idx_t> all_columns(table.column_ids.size());
+  for (std::size_t c = 0; c < table.column_ids.size(); ++c) {
+    all_columns[c] = static_cast<duckdb::idx_t>(c);
+  }
+  if (auto const schema_numeric = narrowest_fixed_width_carrier(table, all_columns)) {
+    return schema_numeric;
+  }
   if (!table.projection_ids.empty()) { return table.projection_ids.front(); }
   if (!table.column_ids.empty()) { return duckdb::idx_t{0}; }
   return std::nullopt;

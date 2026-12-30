@@ -650,16 +650,17 @@ TEST_CASE_METHOD(card_scan_fixture,
                  "Espresso scan: coalesced batch size is capped at 64 MiB for early downstream start",
                  "[scan][espresso_v1222]")
 {
-  // 24 files * 4 columns * 122,880 rows * 8 B ≈ 94 MB total (> 64 MiB cap, < 386 MB split target).
-  write_table(ROWS_PER_ROW_GROUP, FILES);
-  auto info                    = scan_of({KEY, SHIP_DAY, OTHER_DAY}, 3);
-  info->approximate_batch_size = std::size_t{386} << 20;
+  // 24 files * 4 row groups = 96 row groups; with 50% surviving (`ship_day < 50`), total 3-column
+  // BIGINT output is ~135 MiB across multiple 90 MiB planner splits. Without the 64 MiB cap the
+  // first task would coalesce >= 90 MiB before emitting; with the cap it stops right past 64 MiB.
+  write_table(4 * ROWS_PER_ROW_GROUP, FILES);
+  auto info = scan_of({KEY, SHIP_DAY, OTHER_DAY}, 3);
+  add_day_filter(*info, 50);
+  info->approximate_batch_size = std::size_t{90} << 20;
 
   auto const results = run_splits(std::move(info));
-  auto const non_empty = std::ranges::count_if(
-    results, [](outcome const& one) { return one.output->num_rows() > 0; });
-  // With a 386 MB cap one task would hoard all 24 row groups (~71 MiB of 3 BIGINT columns) into a
-  // single batch; with the 64 MiB cap it emits an early batch and leaves the rest for the next task.
-  CHECK(non_empty >= 2);
-  CHECK(are_all_keys_once(sorted_keys(results), ROWS_OF_ALL_FILES));
+  REQUIRE_FALSE(results.empty());
+  CHECK(results.front().output->alloc_size() >= (std::size_t{64} << 20));
+  CHECK(results.front().output->alloc_size() <= (std::size_t{72} << 20));
+  CHECK(are_all_keys_once(sorted_keys(results), 4 * ROWS_OF_ALL_FILES, 50));
 }
